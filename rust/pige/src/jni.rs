@@ -207,6 +207,28 @@ pub extern "system" fn Java_bitshift_pige_GoogleAuthorization_nativeResult(
     }
 }
 
+/// The Android SAF document/tree picker returned for a pending attachment
+/// save (see `PigeBridge.onAttachmentActivityResult`). `request` echoes the id
+/// from the launch call; a null `uri` is the user cancelling. The update loop
+/// pairs the request with the dialog that asked for it and schedules the
+/// bridge write; the target is used once and never stored.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_bitshift_pige_PigeBridge_nativeAttachmentResult(
+    mut env: JNIEnv,
+    _this: JObject,
+    request: JString,
+    uri: JString,
+) {
+    init_logging();
+    let request: String = env.get_string(&request).map(Into::into).unwrap_or_default();
+    let uri: Option<String> = if uri.as_raw().is_null() {
+        None
+    } else {
+        Some(env.get_string(&uri).map(Into::into).unwrap_or_default())
+    };
+    api::attachment_destination_picked(request, uri);
+}
+
 /// A notification tap, forwarded once by `MainActivity.onNewIntent`/`onCreate`.
 /// Best-effort: select the account's Inbox when it is cached, then open the
 /// notified conversation. An empty thread is a summary tap and stops at the

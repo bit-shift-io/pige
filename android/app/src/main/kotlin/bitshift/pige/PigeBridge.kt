@@ -8,6 +8,7 @@ import android.content.Intent
 import android.app.Activity
 import android.net.Uri
 import android.os.Environment
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Log
@@ -256,6 +257,126 @@ object PigeBridge {
         )
     }
 
+    // SAF document pickers for attachment saves. Rust owns all save state;
+    // the bridge only launches the system UI, echoes the request id back with
+    // the picked target, and writes the bytes Rust sends in one call. Targets
+    // are never stored.
+
+    private const val REQUEST_CREATE_DOCUMENT = 4101
+    private const val REQUEST_OPEN_DOCUMENT_TREE = 4102
+
+    private var pendingCreateRequest: String? = null
+    private var pendingTreeRequest: String? = null
+
+    private fun normalizeMime(mimeType: String): String =
+        mimeType.substringBefore(';').trim().ifBlank { "application/octet-stream" }
+
+    /// Launch the SAF create-document picker for one attachment. The request
+    /// id is echoed back through [nativeAttachmentResult] with the picked
+    /// target, or null when the user cancels or no activity is showing.
+    @JvmStatic
+    fun requestCreateDocument(request: String, fileName: String, mimeType: String) {
+        val activity = activityRef?.get()
+        if (activity == null) {
+            Log.w("pige", "attachment save requested with no foreground activity")
+            nativeAttachmentResult(request, null)
+            return
+        }
+        activity.runOnUiThread {
+            pendingCreateRequest = request
+            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = normalizeMime(mimeType)
+                putExtra(Intent.EXTRA_TITLE, fileName)
+            }
+            activity.startActivityForResult(intent, REQUEST_CREATE_DOCUMENT)
+        }
+    }
+
+    /// Launch the SAF open-document-tree picker for Save all.
+    @JvmStatic
+    fun requestOpenDocumentTree(request: String) {
+        val activity = activityRef?.get()
+        if (activity == null) {
+            Log.w("pige", "Save all requested with no foreground activity")
+            nativeAttachmentResult(request, null)
+            return
+        }
+        activity.runOnUiThread {
+            pendingTreeRequest = request
+            activity.startActivityForResult(
+                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE),
+                REQUEST_OPEN_DOCUMENT_TREE,
+            )
+        }
+    }
+
+    /// The SAF picker returned. Answers exactly the pending request; a result
+    /// for a superseded dialog is dropped. Returns true when this code owned
+    /// the request code so `MainActivity` stops forwarding it.
+    @JvmStatic
+    fun onAttachmentActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        val request = when (requestCode) {
+            REQUEST_CREATE_DOCUMENT -> pendingCreateRequest.also { pendingCreateRequest = null }
+            REQUEST_OPEN_DOCUMENT_TREE -> pendingTreeRequest.also { pendingTreeRequest = null }
+            else -> return false
+        }
+        if (request == null) {
+            Log.w("pige", "attachment picker result without a pending request")
+            return true
+        }
+        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        nativeAttachmentResult(request, uri?.toString())
+        return true
+    }
+
+    /// Write attachment bytes to a SAF target in one call. A create-document
+    /// target is written in place (truncating, so picking an existing file
+    /// overwrites it, matching desktop Save-as). A tree target receives a
+    /// document named `name`, replacing an existing child of the same name so
+    /// Save all overwrites instead of creating duplicates.
+    @JvmStatic
+    fun writeAttachment(uri: String, name: String, mimeType: String, bytes: ByteArray) {
+        val resolver = getAppContext().contentResolver
+        val parsed = Uri.parse(uri)
+        val target = if (DocumentsContract.isTreeUri(parsed)) {
+            val treeDocumentId = DocumentsContract.getTreeDocumentId(parsed)
+            val parent = DocumentsContract.buildDocumentUriUsingTree(parsed, treeDocumentId)
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(parsed, treeDocumentId)
+            val existing = resolver.query(
+                children,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                ),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                val idIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIndex = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                var found: Uri? = null
+                while (cursor.moveToNext() && found == null) {
+                    if (cursor.getString(nameIndex) == name) {
+                        found = DocumentsContract.buildDocumentUriUsingTree(parsed, cursor.getString(idIndex))
+                    }
+                }
+                found
+            }
+            existing ?: DocumentsContract.createDocument(
+                resolver,
+                parent,
+                normalizeMime(mimeType),
+                name,
+            ) ?: error("Could not create $name in the chosen folder")
+        } else {
+            parsed
+        }
+        resolver.openOutputStream(target)?.use { stream -> stream.write(bytes) }
+            ?: error("Could not write $name")
+    }
+
+
     @JvmStatic
     fun notify(account: String, thread: String, sender: String, subject: String) {
         NotificationPoster.post(getAppContext(), account, thread, sender, subject)
@@ -303,4 +424,10 @@ object PigeBridge {
 
     @JvmStatic
     private external fun nativeCancelMaintenance()
+
+    // Implemented in the Rust JNI bridge (`jni.rs`). The update loop pairs the
+    // echoed request id with the dialog that asked for it; an unknown or
+    // superseded request is dropped there.
+    @JvmStatic
+    private external fun nativeAttachmentResult(request: String, uri: String?)
 }

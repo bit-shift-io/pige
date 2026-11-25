@@ -10,6 +10,7 @@ use pige_core::mail::{
     MAX_ATTACHMENT_BYTES, MessageHeader, MessageId, StoredMessage, ThreadId, Uid, cache_attachment,
     check_attachment_size, extract_attachments, safe_attachment_filename,
 };
+use pige_core::platform::DocumentPicker;
 use pige_core::platform::fake::{FakeCredentials, FakeNotifier, FakeOpener, FakeTransportFactory};
 use pige_core::store::Store;
 use pige_core::transport::{FakeTransport, FolderState, RemoteFolder};
@@ -340,6 +341,174 @@ async fn storing_attachment_metadata_updates_the_message_flag() {
             .expect("read attachments")
             .is_empty()
     );
+}
+
+/// One recorded bridge write: target, name, MIME type, bytes.
+type RecordedWrite = (String, String, String, Vec<u8>);
+
+/// Records the writes a platform picker forwards over the bridge. Android
+/// writes happen Java-side; the Rust side only hands over the bytes once.
+#[derive(Default)]
+struct FakePicker {
+    writes: std::sync::Mutex<Vec<RecordedWrite>>,
+}
+
+impl FakePicker {
+    fn writes(&self) -> Vec<RecordedWrite> {
+        self.writes.lock().unwrap().clone()
+    }
+}
+
+impl DocumentPicker for FakePicker {
+    fn request_create_document(
+        &self,
+        _request: &str,
+        _filename: &str,
+        _mime: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn request_open_tree(&self, _request: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn write_to_uri(&self, uri: &str, name: &str, mime: &str, bytes: &[u8]) -> Result<(), String> {
+        self.writes.lock().unwrap().push((
+            uri.to_string(),
+            name.to_string(),
+            mime.to_string(),
+            bytes.to_vec(),
+        ));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn save_attachment_to_uri_hands_the_cached_bytes_to_the_picked_target() {
+    let _guard = TEST_LOCK.lock().await;
+    let harness = harness("thread-save-uri").await;
+    let part = extract_attachments(WITH_ATTACHMENT).remove(0);
+    let picker = FakePicker::default();
+
+    api::save_attachment_to_uri(
+        &harness.message.id,
+        &part.part_id,
+        "content://downloads/report",
+        "report.pdf",
+        "application/pdf",
+        &picker,
+    )
+    .await
+    .expect("save attachment to the picked target");
+
+    let writes = picker.writes();
+    assert_eq!(writes.len(), 1, "one bridge write per save");
+    let (uri, name, mime, bytes) = &writes[0];
+    assert_eq!(uri, "content://downloads/report");
+    assert_eq!(name, "report.pdf");
+    assert_eq!(mime, "application/pdf");
+    assert_eq!(bytes, b"hello attachment\n");
+}
+
+#[tokio::test]
+async fn save_all_to_tree_writes_every_part_under_its_hardened_name() {
+    let _guard = TEST_LOCK.lock().await;
+    let harness = harness("thread-save-tree").await;
+    let mut parts = extract_attachments(WITH_ATTACHMENT);
+    // A crafted filename from a hostile message must not escape into the tree.
+    parts[0].filename = "../../evil.pdf".to_string();
+    let picker = FakePicker::default();
+
+    api::save_attachments_to_tree(&harness.message.id, &parts, "content://tree/root", &picker)
+        .await
+        .expect("save all into the tree");
+
+    let writes = picker.writes();
+    assert_eq!(writes.len(), parts.len(), "one write per attachment");
+    let (uri, name, mime, bytes) = &writes[0];
+    assert_eq!(uri, "content://tree/root");
+    assert_eq!(name, "evil.pdf");
+    assert_eq!(mime, "application/pdf");
+    assert_eq!(bytes, b"hello attachment\n");
+}
+
+#[tokio::test]
+async fn save_attachment_writes_the_bytes_to_the_chosen_path() {
+    let _guard = TEST_LOCK.lock().await;
+    let harness = harness("thread-save").await;
+    let part = extract_attachments(WITH_ATTACHMENT).remove(0);
+    let export = harness.dir.path().join("export");
+    std::fs::create_dir_all(&export).unwrap();
+    let destination = export.join("report.pdf");
+
+    let saved = api::save_attachment_to(&harness.message.id, &part.part_id, &destination)
+        .await
+        .expect("save attachment");
+
+    assert_eq!(saved, destination);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"hello attachment\n");
+}
+
+#[tokio::test]
+async fn save_all_writes_every_part_under_its_hardened_name_and_overwrites() {
+    let _guard = TEST_LOCK.lock().await;
+    let harness = harness("thread-save-all").await;
+    let mut parts = extract_attachments(WITH_ATTACHMENT);
+    // A crafted filename from a hostile message must not escape the folder.
+    parts[0].filename = "../../evil.pdf".to_string();
+    let folder = harness.dir.path().join("export");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("evil.pdf"), b"stale copy").unwrap();
+
+    let written = api::save_attachments_to(&harness.message.id, &parts, &folder)
+        .await
+        .expect("save all");
+
+    assert_eq!(written, vec![folder.join("evil.pdf")]);
+    assert_eq!(
+        std::fs::read(folder.join("evil.pdf")).unwrap(),
+        b"hello attachment\n"
+    );
+    // Nothing was written outside the chosen folder.
+    assert!(!harness.dir.path().join("evil.pdf").exists());
+}
+
+#[tokio::test]
+async fn saving_an_already_cached_attachment_never_touches_the_network() {
+    let _guard = TEST_LOCK.lock().await;
+    let harness = harness("thread-save-cached").await;
+    let part = extract_attachments(WITH_ATTACHMENT).remove(0);
+    let export = harness.dir.path().join("export");
+    std::fs::create_dir_all(&export).unwrap();
+
+    api::open_attachment(&harness.message.id, &part.part_id)
+        .await
+        .expect("open caches the file");
+    let transport = harness
+        .factory
+        .transport(&harness.account_id)
+        .await
+        .expect("shared transport");
+    assert_eq!(transport.fetch_body_calls.len(), 1);
+
+    // A later save rides the verified cache; no second fetch.
+    api::save_attachment_to(
+        &harness.message.id,
+        &part.part_id,
+        &export.join("report.pdf"),
+    )
+    .await
+    .expect("save attachment");
+    api::save_attachments_to(&harness.message.id, std::slice::from_ref(&part), &export)
+        .await
+        .expect("save all");
+    let transport = harness
+        .factory
+        .transport(&harness.account_id)
+        .await
+        .expect("shared transport");
+    assert_eq!(transport.fetch_body_calls.len(), 1);
 }
 
 #[tokio::test]

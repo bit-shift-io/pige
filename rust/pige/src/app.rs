@@ -98,6 +98,17 @@ pub enum LearningConfirm {
     Rebuild(AccountId),
 }
 
+/// The pane the open composer was launched from, so closing it returns to the
+/// right place: the reader for a reply or forward, the list for new mail and
+/// saved drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposeOrigin {
+    /// Opened over the reader (reply/forward from an open conversation).
+    Reader,
+    /// Opened over the list (new mail from the app bar, or a saved draft).
+    List,
+}
+
 /// Everything the shell remembers between messages.
 pub struct App {
     /// The latest authoritative cache view.
@@ -165,7 +176,32 @@ pub struct App {
     pub(crate) settings_sync: String,
     /// The open compose surface, if any.
     pub compose: Option<ComposeState>,
+    /// Where the open composer was launched from. `None` exactly when
+    /// [`App::compose`] is `None`.
+    pub(crate) compose_origin: Option<ComposeOrigin>,
+    /// The docked composer's share of the reader-pane height. In-memory
+    /// only; resets to [`DEFAULT_COMPOSE_SPLIT`] on relaunch. On panes
+    /// shorter than the composer's minimum the drag clamp stores a share
+    /// above 1 — [`crate::screens::compose::docked_screen`] re-clamps the
+    /// rendered height.
+    pub(crate) compose_split: f32,
+    /// Whether the docked composer is collapsed to its slim bar.
+    pub(crate) compose_collapsed: bool,
+    /// The last cursor y of an active divider drag, in reader-column
+    /// coordinates. `Some` once the drag has produced its first move (a
+    /// grabbed-but-unmoved drag holds `None`); read only while
+    /// [`Self::compose_dragging`].
+    pub(crate) compose_drag_y: Option<f32>,
+    /// Whether a divider drag is active (grabbed, not yet released).
+    pub(crate) compose_dragging: bool,
 }
+
+/// The composer's share of the pane when it first docks.
+pub(crate) const DEFAULT_COMPOSE_SPLIT: f32 = 0.45;
+/// The docked composer never shrinks below this; the reader keeps its
+/// minimum too, so both stay usable on short windows.
+pub(crate) const COMPOSER_MIN_HEIGHT: f32 = 160.0;
+pub(crate) const READER_MIN_HEIGHT: f32 = 120.0;
 
 impl App {
     /// Build the shell around the process-wide cache. On Linux the core gets
@@ -244,6 +280,11 @@ impl App {
                 settings,
                 settings_sync,
                 compose: None,
+                compose_origin: None,
+                compose_split: DEFAULT_COMPOSE_SPLIT,
+                compose_collapsed: false,
+                compose_drag_y: None,
+                compose_dragging: false,
             },
             startup,
         )
@@ -287,6 +328,11 @@ impl App {
             settings: Settings::default(),
             settings_sync: Settings::default().sync_minutes.to_string(),
             compose: None,
+            compose_origin: None,
+            compose_split: DEFAULT_COMPOSE_SPLIT,
+            compose_collapsed: false,
+            compose_drag_y: None,
+            compose_dragging: false,
         }
     }
 

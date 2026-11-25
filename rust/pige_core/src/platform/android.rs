@@ -236,6 +236,62 @@ pub fn request_all_files_access() -> Result<()> {
     call_void("requestAllFilesAccess", &[])
 }
 
+/// Forwards attachment save requests to `PigeBridge`. The SAF pickers run on
+/// the Java side; the picked target comes back through the activity result
+/// and [`crate::api::attachment_destination_picked`], and the bytes are then
+/// delivered in one bridge call. Targets are never stored on the Rust side.
+pub struct AndroidDocuments;
+
+impl AndroidDocuments {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Default for AndroidDocuments {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::platform::DocumentPicker for AndroidDocuments {
+    fn request_create_document(&self, request: &str, filename: &str, mime: &str) -> Result<()> {
+        call_void("requestCreateDocument", &[request, filename, mime])
+    }
+
+    fn request_open_tree(&self, request: &str) -> Result<()> {
+        call_void("requestOpenDocumentTree", &[request])
+    }
+
+    fn write_to_uri(&self, uri: &str, name: &str, mime: &str, bytes: &[u8]) -> Result<()> {
+        with_env(|env| {
+            let uri = env.new_string(uri).map_err(|error| jni_error(env, error))?;
+            let name = env
+                .new_string(name)
+                .map_err(|error| jni_error(env, error))?;
+            let mime = env
+                .new_string(mime)
+                .map_err(|error| jni_error(env, error))?;
+            let payload = env
+                .byte_array_from_slice(bytes)
+                .map_err(|error| jni_error(env, error))?;
+            env.call_static_method(
+                class()?,
+                "writeAttachment",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)V",
+                &[
+                    (&uri).into(),
+                    (&name).into(),
+                    (&mime).into(),
+                    (&payload).into(),
+                ],
+            )
+            .map(|_| ())
+            .map_err(|error| jni_error(env, error))
+        })
+    }
+}
+
 /// Downloads-backed backup store using MediaStore, so backups are visible in
 /// Files and readable by a later install.
 pub struct AndroidBackupStore;

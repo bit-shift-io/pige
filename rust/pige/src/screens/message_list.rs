@@ -74,7 +74,10 @@ pub fn list_pane<'a>(
                 "Messages you save as drafts appear here.",
             ));
         } else {
-            pane = pane.push(components::scroller(draft_rows(&drafts, app.settings.list_style)));
+            pane = pane.push(components::scroller(draft_rows(
+                &drafts,
+                app.settings.list_style,
+            )));
         }
     } else if app.snapshot.conversations.is_empty() {
         let (title, body) = folder_empty_copy(app);

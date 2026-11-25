@@ -85,6 +85,9 @@ credentials is `BLOCKED` until the user authorizes a disposable-account run.
 | Device case | Status | Note |
 | --- | --- | --- |
 | Install release APK and launch/smoke (no data change) | PASS | `device-smoke.log`; app started, process observed, no message/account mutation |
+| Attachment Save-as (Android SAF): chip Save… opens the system create-document dialog with the hardened filename and MIME prefilled; the picked location receives the bytes; cancelling writes nothing | BLOCKED | needs a device account with an attachment-bearing message |
+| Attachment Save all (Android SAF): reader Save all opens the document-tree picker; every attachment lands in the picked tree under its hardened name; picking a tree that already holds a file of the same name overwrites it instead of creating a copy | BLOCKED | needs a device account with a multi-attachment message |
+| Desktop attachment Save-as/Save all unchanged | PASS | rfd dialogs still dispatched on non-Android; covered by `pige_core` attachment tests |
 | Google/Proton login and verification | BLOCKED | needs disposable live account and consent |
 | Token refresh/rotation and re-authorization | BLOCKED | needs live grant |
 | Process kill and resume | BLOCKED | needs disposable account |

@@ -9,6 +9,7 @@ pub mod android;
 pub mod auth;
 pub mod client;
 pub mod desktop;
+mod drafts;
 mod mailbox;
 mod mutations;
 mod normalize;
@@ -30,6 +31,7 @@ use crate::providers::{
     ProviderSession,
 };
 
+pub use drafts::GmailDrafts;
 pub use mailbox::GmailMailbox;
 pub use mutations::GmailMutations;
 pub use people::{GOOGLE_OTHER_CONTACTS_SOURCE, GOOGLE_SAVED_CONTACTS_SOURCE, GoogleAddressBook};
@@ -208,6 +210,7 @@ impl ProviderFactory for GoogleProviderFactory {
         session.sync = Some(Box::new(GmailSync::new(client.clone(), user)));
         session.address_book = Some(Box::new(GoogleAddressBook::new(client.clone(), user)));
         session.mutations = Some(Box::new(GmailMutations::new(client.clone(), user)));
+        session.drafts = Some(Box::new(GmailDrafts::new(client.clone(), user)));
         session.submission = Some(Box::new(GmailSubmission::new(client, account.clone())));
         Ok(session)
     }

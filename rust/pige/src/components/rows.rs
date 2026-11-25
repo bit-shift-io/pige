@@ -191,9 +191,14 @@ fn list_row_on<'a>(item: ListRow, on_press: Message, surface: RowSurface) -> Ele
         subject_row = subject_row.push(space().width(indicators_width));
     }
 
-    let mut snippet_row =
-        row![label::fitted(item.snippet.clone(), snippet_style, secondary, false, None)]
-            .width(Fill);
+    let mut snippet_row = row![label::fitted(
+        item.snippet.clone(),
+        snippet_style,
+        secondary,
+        false,
+        None
+    )]
+    .width(Fill);
     if indicators_width > 0.0 {
         snippet_row = snippet_row.push(space().width(indicators_width));
     }

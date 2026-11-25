@@ -18,8 +18,8 @@
 //! [`pull_refresh`]. The builders and custom widgets are adapted from
 //! qlaunch's `components.rs` and companion modules (bitshift, MIT).
 
-use iced::{Color, Element};
 use iced::widget::{button as iced_button, column, container, row, space, text};
+use iced::{Color, Element};
 
 use crate::theme::{self, TextRole, Typography};
 use crate::{Message, icons};
@@ -27,9 +27,9 @@ use crate::{Message, icons};
 pub mod avatar;
 pub mod buttons;
 pub mod chips;
-pub mod edge_strip;
 pub mod chrome;
 pub mod dialog;
+pub mod edge_strip;
 pub mod elastic_scroll;
 pub mod fields;
 pub mod label;

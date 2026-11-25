@@ -212,6 +212,7 @@ async fn live_gmail_send_requires_explicit_opt_in() {
     let operation = OperationId::new(uuid::Uuid::new_v4().to_string());
     let request = SubmissionRequest {
         operation: operation.clone(),
+        draft: None,
         message: OutgoingMessage {
             account_id,
             to: vec![Address::new(None, email.clone())],

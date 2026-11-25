@@ -384,12 +384,12 @@ fn normalize(email: &str) -> String {
     email.trim().to_ascii_lowercase()
 }
 
-fn looks_like_remote_id(value: &str) -> bool {
+pub(crate) fn looks_like_remote_id(value: &str) -> bool {
     let value = value.trim();
     !value.is_empty() && !value.contains('@') && !value.contains('<') && !value.contains('>')
 }
 
-fn recipient_list(addresses: &[Address]) -> Value {
+pub(crate) fn recipient_list(addresses: &[Address]) -> Value {
     Value::Array(
         addresses
             .iter()
@@ -682,11 +682,17 @@ impl SubmissionService for ProtonSubmission {
 
     async fn finalize_sent(
         &mut self,
-        _request: &SubmissionRequest,
+        request: &SubmissionRequest,
         _receipt: &SubmissionReceipt,
-        _ctx: &OperationContext,
+        ctx: &OperationContext,
     ) -> Result<(), ProviderError> {
-        // Proton stores the Sent copy itself. Appending would duplicate it.
+        // Proton stores the Sent copy, so appending again would duplicate it.
+        // A pushed draft the send supersedes is still this client's artifact,
+        // though: remove it regardless of the Sent-copy policy, or the next
+        // pull re-imports it as a phantom.
+        if let Some(draft) = &request.draft {
+            super::drafts::delete_proton_draft(&self.client, draft, ctx).await?;
+        }
         Ok(())
     }
 }

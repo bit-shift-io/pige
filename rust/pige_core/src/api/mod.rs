@@ -33,10 +33,12 @@ use crate::account::{
 use crate::config::{self, ConfigDocument};
 use crate::mail::{
     AttachmentPart, Folder, FolderId, FolderKind, MessageId, StoredMessage, ThreadAssigner,
-    ThreadId, Uid, attachment_bytes, cache_attachment, check_attachment_size, sender_display,
-    thread::participants_of,
+    ThreadId, Uid, attachment_bytes, cache_attachment, check_attachment_size,
+    safe_attachment_filename, sender_display, thread::participants_of,
 };
-use crate::platform::{BackupStore, CredentialStore, Notifier, Opener, TransportFactory};
+use crate::platform::{
+    BackupStore, CredentialStore, DocumentPicker, Notifier, Opener, TransportFactory,
+};
 use crate::providers::{
     ContactSourceId, OperationContext, ProviderCapabilities, ProviderFactory, ProviderSession,
     RemoteAttachmentId, RemoteContactId, SubmissionService, imap::ImapSubmission,
@@ -76,7 +78,7 @@ pub use contacts::{
     clear_learned_recipients, pause_learning, rebuild_learned_recipients,
     record_recipient_selection, set_contact_sync, suggest_recipients,
 };
-pub use events::{CoreEvent, back_pressed, subscribe};
+pub use events::{CoreEvent, attachment_destination_picked, back_pressed, subscribe};
 pub use mutations::{
     RECONNECT_ERROR, archive_available, archive_thread, delete_permanently, move_thread, set_read,
     trash_thread,
@@ -2318,6 +2320,69 @@ async fn bounded_flush(
     }
 }
 
+/// Bound a draft push pass by the operation context, exactly like
+/// [`bounded_flush`]: per-row failures are recorded on the rows, and a stalled
+/// call is cut so the pushes stay durable for the next pass.
+async fn bounded_draft_push(
+    store: &Store,
+    account: &Account,
+    service: &mut dyn crate::providers::DraftService,
+    ctx: &OperationContext,
+) -> Result<u32, String> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancellation.cancelled() => Err("operation cancelled".to_string()),
+        _ = tokio::time::sleep_until(ctx.deadline) => {
+            Err("operation deadline exceeded".to_string())
+        }
+        result = send::draft_sync::flush_draft_pushes(store, account, service, ctx) => {
+            result.map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Bound a draft delete drain by the operation context, exactly like
+/// [`bounded_draft_push`]: tombstones the drain cannot confirm stay queued
+/// for the next pass.
+async fn bounded_draft_delete(
+    store: &Store,
+    account: &Account,
+    service: &mut dyn crate::providers::DraftService,
+    ctx: &OperationContext,
+) -> Result<u32, String> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancellation.cancelled() => Err("operation cancelled".to_string()),
+        _ = tokio::time::sleep_until(ctx.deadline) => {
+            Err("operation deadline exceeded".to_string())
+        }
+        result = send::draft_sync::flush_draft_deletes(store, account, service, ctx) => {
+            result.map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Bound a draft pull pass by the operation context, exactly like
+/// [`bounded_draft_push`]: a stalled listing or fetch is cut so the merge
+/// waits for the next pass instead of occupying the account gate.
+async fn bounded_draft_pull(
+    store: &Store,
+    account: &Account,
+    service: &mut dyn crate::providers::DraftService,
+    ctx: &OperationContext,
+) -> Result<send::DraftPullReport, String> {
+    tokio::select! {
+        biased;
+        _ = ctx.cancellation.cancelled() => Err("operation cancelled".to_string()),
+        _ = tokio::time::sleep_until(ctx.deadline) => {
+            Err("operation deadline exceeded".to_string())
+        }
+        result = send::draft_sync::pull_drafts(store, account, service, ctx) => {
+            result
+        }
+    }
+}
+
 async fn sync_folder_inner(id: &FolderId) -> Result<ModelSnapshot, String> {
     let (config, account, folder, ctx, scheduler, sender) = {
         let guard = lock_state();
@@ -3191,64 +3256,11 @@ pub async fn send_mail(message: OutgoingMessage) -> Result<SendOutcome, String> 
     };
     let _ = sender.send(CoreEvent::SnapshotChanged);
 
-    let store = Store::open(database_path(&config.data_dir))
-        .map_err(|error| format!("open outbox store: {error}"))?;
-
-    // Submission is a provider capability from F9 onwards. The flush runs
-    // under the same per-account gate as sync and mutations, so a sync pass can
-    // never read and reconcile the `submitting` row while SMTP delivery is in
-    // flight.
-    if let Ok(ctx) = sessions.context(&account.id, INTERACTIVE_TIMEOUT) {
-        let providers = config.providers.clone();
-        let transports = config.transport.clone();
-        let target = account.clone();
-        let delivery = async {
-            match ctx.bound(providers.open(&target, &ctx)).await {
-                Ok(mut session) => match session.submission_service() {
-                    Ok(service) => {
-                        if let Err(error) =
-                            bounded_flush(&store, &target, service.as_mut(), &ctx).await
-                        {
-                            log::warn!("flush outbox for {}: {error}", target.label);
-                        }
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "no submission service for {}: {}",
-                            target.label,
-                            error.safe_message
-                        );
-                    }
-                },
-                Err(error) => {
-                    log::debug!(
-                        "outbox provider for {} is unreachable: {}",
-                        target.label,
-                        error.safe_message
-                    );
-                    // IMAP is only needed for the Sent copy and mailbox reads;
-                    // SMTP can still deliver. Keep the durable state machine
-                    // but build the submission service directly from the
-                    // protocol transports, so the message is not stranded just
-                    // because the mailbox connection failed.
-                    if ctx.ensure_active().is_ok() && target.imap_smtp().is_some() {
-                        let mut fallback = ImapSubmission::new(transports, target.clone());
-                        if let Err(error) =
-                            bounded_flush(&store, &target, &mut fallback, &ctx).await
-                        {
-                            log::warn!("SMTP-only flush outbox for {}: {error}", target.label);
-                        }
-                    }
-                }
-            }
-        };
-        if let Err(error) = scheduler.run_interactive(&ctx, delivery).await {
-            log::debug!(
-                "outbox for {} is waiting for the account gate: {error}",
-                account.label
-            );
-        }
-    }
+    let store = Arc::new(
+        Store::open(database_path(&config.data_dir))
+            .map_err(|error| format!("open outbox store: {error}"))?,
+    );
+    flush_outbox_now(store.clone(), &config, &sessions, &scheduler, &account).await;
 
     let entry = store
         .outbox_entry(&id)
@@ -3281,51 +3293,379 @@ pub async fn send_mail(message: OutgoingMessage) -> Result<SendOutcome, String> 
     Ok(SendOutcome { snapshot, queued })
 }
 
-/// Save a new draft. Drafts are local rows and never touch the network.
+/// Send an existing draft. The row keeps its id and its provider draft
+/// identity, leaves the Drafts list, and goes through the durable submission
+/// state machine; after delivery the finalize pass removes the server draft
+/// copy. An offline send leaves the row queued like any other send.
+pub async fn send_draft(id: &OutboxId, message: OutgoingMessage) -> Result<SendOutcome, String> {
+    let (config, sessions, scheduler, account, sender) = {
+        let guard = lock_state();
+        let state = guard
+            .as_ref()
+            .ok_or_else(|| "pige api is not initialized".to_string())?;
+        let account = find_account(&state.store, &message.account_id)?;
+        let entry = state
+            .store
+            .outbox_entry(id)
+            .map_err(|error| format!("read draft: {error}"))?
+            .ok_or_else(|| "this draft no longer exists".to_string())?;
+        if entry.state != send::SubmissionState::Draft {
+            return Err("this draft is no longer editable".to_string());
+        }
+        if message.recipients().is_empty() {
+            return Err("message has no recipients".to_string());
+        }
+        // Update the fields first (keeping the row's id), then hand the row to
+        // the submission state machine. The stored draft bytes are dropped so
+        // the send builds fresh envelope bytes: the Bcc header stays out of
+        // the delivered message.
+        send::update_draft(&state.store, id, &message)
+            .map_err(|error| format!("update draft: {error}"))?;
+        state
+            .store
+            .clear_outbox_raw(id)
+            .map_err(|error| format!("update draft: {error}"))?;
+        if !state
+            .store
+            .queue_outbox_draft(id)
+            .map_err(|error| format!("queue message: {error}"))?
+        {
+            return Err("this draft is no longer editable".to_string());
+        }
+        (
+            state.config.clone(),
+            state.sessions.clone(),
+            state.scheduler.clone(),
+            account,
+            state.events.clone(),
+        )
+    };
+    let _ = sender.send(CoreEvent::SnapshotChanged);
+
+    let store = Arc::new(
+        Store::open(database_path(&config.data_dir))
+            .map_err(|error| format!("open outbox store: {error}"))?,
+    );
+    flush_outbox_now(store.clone(), &config, &sessions, &scheduler, &account).await;
+
+    let entry = store
+        .outbox_entry(id)
+        .map_err(|error| format!("read outbox: {error}"))?;
+    let queued = entry.as_ref().is_some_and(|entry| {
+        matches!(
+            entry.state,
+            send::SubmissionState::Queued
+                | send::SubmissionState::Preparing
+                | send::SubmissionState::Submitting
+        )
+    });
+    let failure = entry.as_ref().and_then(|entry| match entry.state {
+        send::SubmissionState::Rejected | send::SubmissionState::Uncertain => {
+            entry.error.clone().or_else(|| {
+                Some(
+                    "the message may already have been sent; check Sent before retrying"
+                        .to_string(),
+                )
+            })
+        }
+        _ => None,
+    });
+
+    let snapshot = snapshot();
+    let _ = sender.send(CoreEvent::SnapshotChanged);
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    Ok(SendOutcome { snapshot, queued })
+}
+
+/// Try to flush an account's outbox now: provider submission when reachable,
+/// otherwise the SMTP-only fallback. Every row stays durable on any failure;
+/// accepted rows only retry the Sent copy (and the draft-copy cleanup) later.
+async fn flush_outbox_now(
+    store: Arc<Store>,
+    config: &Config,
+    sessions: &Arc<crate::auth::AccountSessionManager>,
+    scheduler: &AccountScheduler,
+    account: &Account,
+) {
+    // Submission is a provider capability from F9 onwards. The flush runs
+    // under the same per-account gate as sync and mutations, so a sync pass can
+    // never read and reconcile the `submitting` row while SMTP delivery is in
+    // flight.
+    let Ok(ctx) = sessions.context(&account.id, INTERACTIVE_TIMEOUT) else {
+        return;
+    };
+    let providers = config.providers.clone();
+    let transports = config.transport.clone();
+    let target = account.clone();
+    let inner_ctx = ctx.clone();
+    let delivery = async move {
+        let ctx = &inner_ctx;
+        match ctx.bound(providers.open(&target, ctx)).await {
+            Ok(mut session) => match session.submission_service() {
+                Ok(service) => {
+                    if let Err(error) = bounded_flush(&store, &target, service.as_mut(), ctx).await
+                    {
+                        log::warn!("flush outbox for {}: {error}", target.label);
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "no submission service for {}: {}",
+                        target.label,
+                        error.safe_message
+                    );
+                }
+            },
+            Err(error) => {
+                log::debug!(
+                    "outbox provider for {} is unreachable: {}",
+                    target.label,
+                    error.safe_message
+                );
+                // IMAP is only needed for the Sent copy and mailbox reads;
+                // SMTP can still deliver. Keep the durable state machine
+                // but build the submission service directly from the
+                // protocol transports, so the message is not stranded just
+                // because the mailbox connection failed.
+                if ctx.ensure_active().is_ok() && target.imap_smtp().is_some() {
+                    let mut fallback = ImapSubmission::new(transports, target.clone());
+                    if let Err(error) = bounded_flush(&store, &target, &mut fallback, ctx).await {
+                        log::warn!("SMTP-only flush outbox for {}: {error}", target.label);
+                    }
+                }
+            }
+        }
+    };
+    if let Err(error) = scheduler.run_interactive(&ctx, delivery).await {
+        log::debug!(
+            "outbox for {} is waiting for the account gate: {error}",
+            account.label
+        );
+    }
+}
+
+/// Save a new draft. The row is durable before anything touches the network;
+/// while online the provider copy is pushed in the background, and offline the
+/// row waits for the next sync.
 pub fn save_draft(message: OutgoingMessage) -> Result<OutboxId, String> {
     let sender;
     let id;
+    let kick;
     {
         let guard = lock_state();
         let state = guard
             .as_ref()
             .ok_or_else(|| "pige api is not initialized".to_string())?;
+        let account = find_account(&state.store, &message.account_id)?;
         id = send::save_draft(&state.store, message)
             .map_err(|error| format!("save draft: {error}"))?;
+        kick = (
+            state.config.clone(),
+            state.sessions.clone(),
+            state.scheduler.clone(),
+            account,
+        );
         sender = state.events.clone();
     }
     let _ = sender.send(CoreEvent::SnapshotChanged);
+    let (config, sessions, scheduler, account) = kick;
+    spawn_draft_push(config, sessions, scheduler, account);
     Ok(id)
 }
 
-/// Replace an existing draft's fields while keeping its id.
+/// Replace an existing draft's fields while keeping its id (and its provider
+/// Message-ID). While online the replacement is pushed in the background.
 pub fn update_draft(id: &OutboxId, message: OutgoingMessage) -> Result<(), String> {
     let sender;
+    let kick;
     {
         let guard = lock_state();
         let state = guard
             .as_ref()
             .ok_or_else(|| "pige api is not initialized".to_string())?;
+        let account = find_account(&state.store, &message.account_id)?;
         send::update_draft(&state.store, id, &message)
             .map_err(|error| format!("update draft: {error}"))?;
+        kick = (
+            state.config.clone(),
+            state.sessions.clone(),
+            state.scheduler.clone(),
+            account,
+        );
         sender = state.events.clone();
     }
     let _ = sender.send(CoreEvent::SnapshotChanged);
+    let (config, sessions, scheduler, account) = kick;
+    spawn_draft_push(config, sessions, scheduler, account);
     Ok(())
 }
 
-/// Delete a draft and refresh the snapshot.
+/// Push every pending draft for `account` in the background.
+///
+/// Deliberately best-effort and once-only: without a runtime, with the account
+/// gate busy, or with the provider unreachable, the row keeps its pending push
+/// state and the next sync pass pushes it instead. Failures never loop.
+fn spawn_draft_push(
+    config: Config,
+    sessions: Arc<crate::auth::AccountSessionManager>,
+    scheduler: Arc<AccountScheduler>,
+    account: Account,
+) {
+    tokio::spawn(async move {
+        push_drafts_best_effort(config, sessions, scheduler, account).await;
+    });
+}
+
+async fn push_drafts_best_effort(
+    config: Config,
+    sessions: Arc<crate::auth::AccountSessionManager>,
+    scheduler: Arc<AccountScheduler>,
+    account: Account,
+) {
+    let Ok(store) = Store::open(database_path(&config.data_dir)) else {
+        return;
+    };
+    // Only wake the network when a draft actually owes a push.
+    let pending = match store.outbox_drafts(Some(&account.id)) {
+        Ok(pending) => pending,
+        Err(error) => {
+            log::warn!("read pending drafts for {}: {error}", account.label);
+            return;
+        }
+    };
+    if !pending.iter().any(|entry| entry.draft.needs_push()) {
+        return;
+    }
+    let Ok(ctx) = sessions.context(&account.id, INTERACTIVE_TIMEOUT) else {
+        return;
+    };
+    let providers = config.providers.clone();
+    let push = async {
+        match ctx.bound(providers.open(&account, &ctx)).await {
+            Ok(mut session) => {
+                let Some(drafts) = session.drafts.as_mut() else {
+                    return;
+                };
+                if let Err(error) =
+                    send::draft_sync::flush_draft_pushes(&store, &account, drafts.as_mut(), &ctx)
+                        .await
+                {
+                    log::warn!("draft push for {}: {error}", account.label);
+                }
+            }
+            Err(error) => log::debug!(
+                "draft push for {} is offline: {}",
+                account.label,
+                error.safe_message
+            ),
+        }
+    };
+    if let Err(error) = scheduler.run_interactive(&ctx, push).await {
+        log::debug!(
+            "draft push for {} waited out the account gate: {error}",
+            account.label
+        );
+    }
+}
+
+/// Drain a discard's pending server deletes in the background, after a local
+/// discard. Best-effort and once-only, like [`spawn_draft_push`]: the
+/// tombstones the drain cannot confirm stay queued for the next sync pass.
+fn spawn_draft_delete(
+    config: Config,
+    sessions: Arc<crate::auth::AccountSessionManager>,
+    scheduler: Arc<AccountScheduler>,
+    account: Account,
+) {
+    tokio::spawn(async move {
+        let Ok(ctx) = sessions.context(&account.id, INTERACTIVE_TIMEOUT) else {
+            return;
+        };
+        let providers = config.providers.clone();
+        let drain = async {
+            match ctx.bound(providers.open(&account, &ctx)).await {
+                Ok(mut session) => {
+                    let store = match Store::open(database_path(&config.data_dir)) {
+                        Ok(store) => store,
+                        Err(error) => {
+                            log::debug!("draft delete for {}: {error}", account.label);
+                            return;
+                        }
+                    };
+                    if let Ok(drafts) = session.drafts_service()
+                        && let Ok(removed) = send::draft_sync::flush_draft_deletes(
+                            &store,
+                            &account,
+                            drafts.as_mut(),
+                            &ctx,
+                        )
+                        .await
+                        && removed > 0
+                    {
+                        log::debug!("deleted {removed} discarded draft(s) for {}", account.label);
+                    }
+                }
+                Err(error) => log::debug!(
+                    "draft delete for {} is offline: {}",
+                    account.label,
+                    error.safe_message
+                ),
+            }
+        };
+        if let Err(error) = scheduler.run_interactive(&ctx, drain).await {
+            log::debug!(
+                "draft delete for {} waited out the account gate: {error}",
+                account.label
+            );
+        }
+    });
+}
+
+/// Delete a draft and its provider copy, then refresh the snapshot.
+///
+/// The local row is removed immediately; the server copy is deleted in the
+/// background. The deleted identity is recorded first, so if that delete
+/// cannot run (offline, gate busy) the tombstone both keeps the pull from
+/// re-importing the still-existing copy and queues the delete for the next
+/// sync pass.
 pub fn discard_draft(id: &OutboxId) -> Result<ModelSnapshot, String> {
     let sender;
     let snapshot;
+    let delete;
     {
         let guard = lock_state();
         let state = guard
             .as_ref()
             .ok_or_else(|| "pige api is not initialized".to_string())?;
+        let entry = state
+            .store
+            .outbox_entry(id)
+            .map_err(|error| format!("read draft: {error}"))?;
+        delete = entry.and_then(|entry| {
+            let (remote_id, folder) = entry.draft.identity()?;
+            let account = find_account(&state.store, &entry.message.account_id).ok()?;
+            // The tombstone is recorded before the row is deleted: a crash in
+            // between leaves a harmless extra tombstone, never a resurrection.
+            state
+                .store
+                .insert_draft_tombstone(&entry.message.account_id, remote_id, folder)
+                .map_err(|error| format!("record discard: {error}"))
+                .ok()?;
+            Some((
+                state.config.clone(),
+                state.sessions.clone(),
+                state.scheduler.clone(),
+                account,
+            ))
+        });
         send::discard_draft(&state.store, id).map_err(|error| format!("discard draft: {error}"))?;
         sender = state.events.clone();
         snapshot = state.build_snapshot();
+    }
+    if let Some((config, sessions, scheduler, account)) = delete {
+        spawn_draft_delete(config, sessions, scheduler, account);
     }
     let _ = sender.send(CoreEvent::SnapshotChanged);
     Ok(snapshot)
@@ -3377,14 +3717,14 @@ pub fn open_url(url: &str) -> Result<(), String> {
     state.config.opener.open_url(url)
 }
 
-/// Fetch, cache, and open one attachment through the platform opener.
+/// Fetch and cache one attachment, returning its on-disk cache file.
 ///
-/// Cached bytes are reused across opens. The first open fetches the raw
-/// message, extracts the requested part, writes it below
+/// Cached bytes are reused across opens and saves. The first resolution
+/// fetches the raw message, extracts the requested part, writes it below
 /// `cache_dir/attachments`, records the metadata and cache path, and only then
-/// hands the file to [`Opener::open_file`]. Parts over
-/// [`crate::mail::MAX_ATTACHMENT_BYTES`] are rejected before they are written.
-pub async fn open_attachment(message: &MessageId, part: &str) -> Result<PathBuf, String> {
+/// returns the file path. Parts over [`crate::mail::MAX_ATTACHMENT_BYTES`] are
+/// rejected before they are written.
+async fn attachment_cache_path(message: &MessageId, part: &str) -> Result<PathBuf, String> {
     let (config, account, remote, cached_path, ctx) = {
         let guard = lock_state();
         let state = guard
@@ -3516,7 +3856,12 @@ pub async fn open_attachment(message: &MessageId, part: &str) -> Result<PathBuf,
             path
         }
     };
+    Ok(path)
+}
 
+/// Open one attachment through the platform viewer.
+pub async fn open_attachment(message: &MessageId, part: &str) -> Result<PathBuf, String> {
+    let path = attachment_cache_path(message, part).await?;
     let opener = {
         let guard = lock_state();
         guard
@@ -3528,6 +3873,89 @@ pub async fn open_attachment(message: &MessageId, part: &str) -> Result<PathBuf,
     };
     opener.open_file(&path)?;
     Ok(path)
+}
+
+/// Save one attachment to the user-chosen `destination`, replacing any
+/// existing file. The verified cache/fetch pipeline is shared with
+/// [`open_attachment`], so an attachment already in the cache is never
+/// re-downloaded.
+pub async fn save_attachment_to(
+    message: &MessageId,
+    part_id: &str,
+    destination: &Path,
+) -> Result<PathBuf, String> {
+    let cached = attachment_cache_path(message, part_id).await?;
+    write_saved_attachment(&cached, destination)?;
+    Ok(destination.to_path_buf())
+}
+
+/// Save all: write every named attachment part into `directory`, each under
+/// its hardened filename, replacing existing files. Returns the written paths
+/// in MIME order.
+pub async fn save_attachments_to(
+    message: &MessageId,
+    parts: &[AttachmentPart],
+    directory: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    let mut written = Vec::with_capacity(parts.len());
+    for part in parts {
+        let cached = attachment_cache_path(message, &part.part_id).await?;
+        let destination = directory.join(safe_attachment_filename(&part.filename, "attachment"));
+        write_saved_attachment(&cached, &destination)?;
+        written.push(destination);
+    }
+    Ok(written)
+}
+
+/// Save one attachment's bytes to `uri`, a SAF document the user picked on
+/// Android. The bytes cross the bridge in one call and the target is never
+/// stored. The verified cache/fetch pipeline is shared with
+/// [`save_attachment_to`], so a cached attachment is never re-downloaded.
+pub async fn save_attachment_to_uri(
+    message: &MessageId,
+    part_id: &str,
+    uri: &str,
+    name: &str,
+    mime: &str,
+    picker: &dyn DocumentPicker,
+) -> Result<(), String> {
+    let bytes = cached_attachment_bytes(message, part_id).await?;
+    picker.write_to_uri(uri, name, mime, &bytes)
+}
+
+/// Save all into `tree_uri`, a SAF document tree the user picked on Android:
+/// one document per named attachment part, each under its hardened filename,
+/// in MIME order. The tree target is never stored.
+pub async fn save_attachments_to_tree(
+    message: &MessageId,
+    parts: &[AttachmentPart],
+    tree_uri: &str,
+    picker: &dyn DocumentPicker,
+) -> Result<(), String> {
+    for part in parts {
+        let bytes = cached_attachment_bytes(message, &part.part_id).await?;
+        let name = safe_attachment_filename(&part.filename, "attachment");
+        picker.write_to_uri(tree_uri, &name, &part.content_type, &bytes)?;
+    }
+    Ok(())
+}
+
+/// One attachment's bytes through the same verified cache-first pipeline as
+/// [`open_attachment`], capped like every other attachment write.
+async fn cached_attachment_bytes(message: &MessageId, part_id: &str) -> Result<Vec<u8>, String> {
+    let cached = attachment_cache_path(message, part_id).await?;
+    let bytes = std::fs::read(&cached).map_err(|error| format!("read attachment: {error}"))?;
+    check_attachment_size(bytes.len() as u64).map_err(|error| error.to_string())?;
+    Ok(bytes)
+}
+
+/// Copy one cached attachment file over `destination`. The 25 MiB cap is
+/// enforced again on the bytes actually copied.
+fn write_saved_attachment(cached: &Path, destination: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(cached).map_err(|error| format!("read attachment: {error}"))?;
+    check_attachment_size(bytes.len() as u64).map_err(|error| error.to_string())?;
+    std::fs::write(destination, bytes).map_err(|error| format!("write attachment: {error}"))?;
+    Ok(())
 }
 
 /// Accept a recorded cache path only when it still resolves to a regular file
@@ -3979,6 +4407,51 @@ async fn sync_one(
             if has_pending && let Some(service) = session.submission.as_mut() {
                 match bounded_flush(store, &target, service.as_mut(), &sync_ctx).await {
                     Ok(outbox) => outbox_errors.extend(outbox.errors),
+                    Err(error) => outbox_errors.push(error),
+                }
+            }
+
+            // Drafts saved while offline push once the provider is reachable
+            // again, through the same gate and the same once-per-pass rule as
+            // the outbox flush. `Uncertain` rows are submissions, not drafts,
+            // and are never touched here.
+            let has_draft_pushes = store
+                .outbox_drafts(Some(&target.id))
+                .is_ok_and(|drafts| drafts.iter().any(|entry| entry.draft.needs_push()));
+            if has_draft_pushes && let Some(drafts) = session.drafts.as_mut() {
+                match bounded_draft_push(store, &target, drafts.as_mut(), &sync_ctx).await {
+                    Ok(pushed) if pushed > 0 => {
+                        log::debug!("pushed {pushed} draft(s) for {}", target.label);
+                    }
+                    Ok(_) => {}
+                    Err(error) => outbox_errors.push(error),
+                }
+            }
+
+            // Two-way draft reconciliation: with the push pass done, drain
+            // any discards that could not reach the provider earlier, then
+            // merge the provider's Drafts store into the outbox. Imported rows
+            // land already synced and pulled rows stay synced, so nothing the
+            // pull reconciled is ever pushed straight back.
+            if let Some(drafts) = session.drafts.as_mut() {
+                match bounded_draft_delete(store, &target, drafts.as_mut(), &sync_ctx).await {
+                    Ok(removed) if removed > 0 => {
+                        log::debug!("deleted {removed} discarded draft(s) for {}", target.label);
+                    }
+                    Ok(_) => {}
+                    Err(error) => outbox_errors.push(error),
+                }
+                match bounded_draft_pull(store, &target, drafts.as_mut(), &sync_ctx).await {
+                    Ok(report) if report.any() => {
+                        log::debug!(
+                            "draft pull for {}: imported {} updated {} removed {}",
+                            target.label,
+                            report.imported,
+                            report.updated,
+                            report.removed
+                        );
+                    }
+                    Ok(_) => {}
                     Err(error) => outbox_errors.push(error),
                 }
             }

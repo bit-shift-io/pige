@@ -309,6 +309,87 @@ impl GmailApi {
         let url = with_query(self.url(&["messages", id])?, &query);
         self.client.get_json(ctx, url).await
     }
+
+    /// Store a new draft holding the exact RFC 5322 bytes. Gmail derives the
+    /// draft's recipients from those headers, so the bytes (including Bcc) are
+    /// passed through unchanged.
+    pub(crate) async fn create_draft(
+        &self,
+        raw: &[u8],
+        ctx: &OperationContext,
+    ) -> Result<DraftResponse, ProviderError> {
+        let body = serde_json::json!({
+            "message": { "raw": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw) },
+        });
+        self.client
+            .post_json::<_, DraftResponse>(ctx, self.url(&["drafts"])?, &body)
+            .await
+    }
+
+    /// Replace a stored draft with new bytes. Gmail keeps the resource id.
+    pub(crate) async fn update_draft(
+        &self,
+        id: &str,
+        raw: &[u8],
+        ctx: &OperationContext,
+    ) -> Result<DraftResponse, ProviderError> {
+        let body = serde_json::json!({
+            "message": { "raw": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw) },
+        });
+        self.client
+            .put_json::<_, DraftResponse>(ctx, self.url(&["drafts", id])?, &body)
+            .await
+    }
+
+    /// Remove a stored draft. A 404 means it is already gone.
+    pub(crate) async fn delete_draft(
+        &self,
+        id: &str,
+        ctx: &OperationContext,
+    ) -> Result<(), ProviderError> {
+        self.client.delete(ctx, self.url(&["drafts", id])?).await
+    }
+
+    /// List the account's draft resources. The list response names resources
+    /// only (id plus stored message id); the Message-ID and `internalDate` a
+    /// merge needs come from fetching each draft.
+    pub(crate) async fn list_drafts(
+        &self,
+        page_token: Option<&str>,
+        ctx: &OperationContext,
+    ) -> Result<DraftListResponse, ProviderError> {
+        let mut query = vec![("maxResults", "100".to_string())];
+        if let Some(token) = page_token {
+            query.push(("pageToken", token.to_string()));
+        }
+        let url = with_query(self.url(&["drafts"])?, &query);
+        self.client.get_json(ctx, url).await
+    }
+
+    /// One stored draft resource in full: headers, `internalDate`, and the
+    /// exact stored bytes under `message.raw`.
+    pub(crate) async fn get_draft(
+        &self,
+        id: &str,
+        ctx: &OperationContext,
+    ) -> Result<DraftResponse, ProviderError> {
+        self.client.get_json(ctx, self.url(&["drafts", id])?).await
+    }
+
+    /// One stored draft resource without the bytes: headers and
+    /// `internalDate` only. The listing path uses this so a quiet account
+    /// costs one listing and no body downloads.
+    pub(crate) async fn get_draft_metadata(
+        &self,
+        id: &str,
+        ctx: &OperationContext,
+    ) -> Result<DraftResponse, ProviderError> {
+        let url = with_query(
+            self.url(&["drafts", id])?,
+            &[("format", "metadata".to_string())],
+        );
+        self.client.get_json(ctx, url).await
+    }
 }
 
 pub(crate) fn with_query(mut url: Url, query: &[(&str, String)]) -> Url {
@@ -392,6 +473,27 @@ impl GoogleClient {
                 ApiSurface::Gmail,
                 ctx,
                 reqwest::Method::POST,
+                url,
+                Some(serde_json::to_value(body).map_err(|error| {
+                    ProviderError::transient("could not encode a Gmail request")
+                        .with_source_detail(error.to_string())
+                })?),
+            )
+            .await?;
+        decode_json(&bytes)
+    }
+
+    async fn put_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        ctx: &OperationContext,
+        url: Url,
+        body: &B,
+    ) -> Result<T, ProviderError> {
+        let bytes = self
+            .send(
+                ApiSurface::Gmail,
+                ctx,
+                reqwest::Method::PUT,
                 url,
                 Some(serde_json::to_value(body).map_err(|error| {
                     ProviderError::transient("could not encode a Gmail request")
@@ -726,6 +828,25 @@ pub(crate) struct MessageListResponse {
     pub(crate) result_size_estimate: Option<u64>,
 }
 
+/// One Gmail draft resource: the named draft wrapper plus the stored message.
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftResponse {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) message: Option<Message>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DraftListResponse {
+    #[serde(default)]
+    pub(crate) drafts: Vec<DraftResponse>,
+    #[serde(default)]
+    pub(crate) next_page_token: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Message {
@@ -741,6 +862,10 @@ pub(crate) struct Message {
     pub(crate) internal_date: Option<String>,
     #[serde(default)]
     pub(crate) size_estimate: Option<u64>,
+    /// The stored RFC 5322 bytes (base64url), returned by the full-format
+    /// draft and message gets.
+    #[serde(default)]
+    pub(crate) raw: Option<String>,
     #[serde(default)]
     pub(crate) payload: Option<Payload>,
 }

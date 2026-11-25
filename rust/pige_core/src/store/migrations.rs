@@ -9,6 +9,8 @@ mod v13;
 mod v14;
 mod v15;
 mod v16;
+mod v17;
+mod v18;
 mod v2;
 mod v3;
 mod v4;
@@ -74,7 +76,11 @@ impl Store {
     /// bounds short-prefix lookups to an indexed top-N; v14 adds durable
     /// header-history learning progress and the rate-limit retry time; v15
     /// adds durable learning pause/epoch/clear controls; v16 adds source-scoped
-    /// contact snapshot generations and their durable progress.
+    /// contact snapshot generations and their durable progress; v17 adds the
+    /// provider draft identity columns (remote id, remote folder, push state,
+    /// provider timestamp) to the outbox; v18 adds draft tombstones — deleted
+    /// provider draft identities that the pull must skip and the sync pass
+    /// must drain.
     pub fn migrate(&self) -> Result<(), StoreError> {
         self.migrate_to(SCHEMA_VERSION)
     }
@@ -184,6 +190,14 @@ impl Store {
         if version < 16 && target >= 16 {
             v16::apply(&tx)?;
             version = 16;
+        }
+        if version < 17 && target >= 17 {
+            v17::apply(&tx)?;
+            version = 17;
+        }
+        if version < 18 && target >= 18 {
+            v18::apply(&tx)?;
+            version = 18;
         }
 
         // The rebuild must not leave a dangling reference behind; check before

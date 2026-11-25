@@ -2,6 +2,7 @@
 //! persistent outbox.
 
 pub mod compose;
+pub mod draft_sync;
 pub mod outbox;
 pub mod submission;
 
@@ -10,12 +11,15 @@ use crate::mail::Address;
 use crate::transport::{SendError, SmtpSender};
 
 pub use compose::{
-    ComposeError, build_mime, build_mime_with_parts, build_mime_with_parts_for_api,
-    forward_message, forward_subject, quote_body, raw_message_id, reply_message, reply_subject,
+    ComposeError, build_mime, build_mime_for_draft, build_mime_with_parts,
+    build_mime_with_parts_for_api, forward_message, forward_subject, quote_body, raw_message_id,
+    reply_message, reply_subject,
 };
+pub use draft_sync::{DraftPullReport, flush_draft_pushes, pull_drafts, push_draft};
 pub use outbox::{
-    OutboxEntry, OutboxId, OutboxReport, OutboxState, discard_draft, drafts, flush_outbox,
-    flush_outbox_smtp_only, list_outbox, outbox_entry, queue_send, save_draft, update_draft,
+    DraftSync, DraftSyncState, OutboxEntry, OutboxId, OutboxReport, OutboxState, discard_draft,
+    drafts, flush_outbox, flush_outbox_smtp_only, list_outbox, outbox_entry, queue_send,
+    save_draft, update_draft,
 };
 pub use submission::{
     MAX_SUBMISSION_ATTACHMENT_BYTES, SubmissionObserver, SubmissionState, flush_provider_outbox,

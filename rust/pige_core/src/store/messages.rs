@@ -744,7 +744,9 @@ fn preview_on(
         )
         .optional()?;
     Ok(body
-        .and_then(|(plain, html)| crate::mail::snippet_from_parts(plain.as_deref(), html.as_deref()))
+        .and_then(|(plain, html)| {
+            crate::mail::snippet_from_parts(plain.as_deref(), html.as_deref())
+        })
         .unwrap_or_default())
 }
 

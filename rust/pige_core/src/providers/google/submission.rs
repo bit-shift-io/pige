@@ -362,11 +362,17 @@ impl SubmissionService for GmailSubmission {
 
     async fn finalize_sent(
         &mut self,
-        _request: &SubmissionRequest,
+        request: &SubmissionRequest,
         _receipt: &SubmissionReceipt,
-        _ctx: &OperationContext,
+        ctx: &OperationContext,
     ) -> Result<(), ProviderError> {
-        // Gmail stores the Sent copy. Appending again would duplicate it.
+        // Gmail stores the Sent copy, so appending again would duplicate it.
+        // A pushed draft the send supersedes is still this client's artifact,
+        // though: remove it regardless of the Sent-copy policy, or the next
+        // pull re-imports it as a phantom.
+        if let Some(draft) = &request.draft {
+            super::drafts::delete_gmail_draft(&self.api, draft, ctx).await?;
+        }
         Ok(())
     }
 }

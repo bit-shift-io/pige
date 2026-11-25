@@ -511,6 +511,9 @@ pub struct SubmissionRequest {
     pub message: crate::send::OutgoingMessage,
     pub attachments: Vec<SubmissionAttachment>,
     pub prepared: Option<PreparedSubmission>,
+    /// The provider draft copy this submission supersedes, when the row was a
+    /// pushed draft. `finalize_sent` removes it after delivery is proven.
+    pub draft: Option<DraftIdentity>,
 }
 
 /// Proof that a provider accepted a submission.
@@ -519,6 +522,38 @@ pub struct SubmissionReceipt {
     pub operation: OperationId,
     pub remote_message: Option<RemoteMessageId>,
     pub remote_thread: Option<RemoteThreadId>,
+}
+
+/// Where a stored draft lives on its provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftIdentity {
+    /// The provider's stable identifier for the stored draft. For IMAP this is
+    /// the draft's own Message-ID (the only IMAP identity that survives
+    /// UIDVALIDITY resets, and the key later pull sync dedups by); native
+    /// providers use their resource id.
+    pub remote_id: String,
+    /// The provider folder/collection holding the draft.
+    pub folder: String,
+    /// Provider-reported modification time of the stored copy, when the
+    /// provider has one. IMAP has none; native providers do.
+    pub provider_updated_at: Option<i64>,
+}
+
+/// A draft to store on the provider: the message fields plus the exact MIME
+/// bytes to persist. The bytes carry the stable Message-ID that keeps every
+/// push an update of the same provider draft.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftPayload {
+    pub message: crate::send::OutgoingMessage,
+    pub raw: Vec<u8>,
+}
+
+/// A draft as the provider reports it, for two-way reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderDraft {
+    pub identity: DraftIdentity,
+    /// The stored draft's RFC 5322 Message-ID, when it has one.
+    pub message_id: Option<String>,
 }
 
 /// Result of attempting to submit: `Unknown` must never be retried blindly.

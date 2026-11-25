@@ -137,12 +137,50 @@ pub enum Message {
     OpenUrl(String),
     /// Download (if needed) and open one attachment from the reader.
     OpenAttachment(MessageId, String),
+    /// A reader chip's "Save…" action: open the native save dialog prefilled
+    /// with the attachment's hardened filename. Android also needs the part's
+    /// MIME type to prefill the SAF create-document intent.
+    SaveAttachmentAs {
+        message: MessageId,
+        part: String,
+        filename: String,
+        content_type: String,
+    },
+    /// The native save dialog returned. `None` means the user cancelled.
+    SaveAttachmentChosen {
+        message: MessageId,
+        part: String,
+        destination: Option<std::path::PathBuf>,
+    },
+    /// One attachment was written (or failed) at the chosen destination.
+    AttachmentSaved(Result<std::path::PathBuf, String>),
+    /// The reader's "Save all": open the native folder picker.
+    SaveAllAttachments,
+    /// The Save all folder picker returned. `None` means the user cancelled.
+    SaveAllFolderChosen(Option<std::path::PathBuf>),
+    /// The Save all batch finished, with the files it wrote.
+    AttachmentsSaved(Result<Vec<std::path::PathBuf>, String>),
+    /// The Android SAF document/tree picker returned for a pending save.
+    /// `None` means the user cancelled; the request id pairs the result with
+    /// the dialog that asked for it.
+    AttachmentDestinationPicked {
+        request: String,
+        uri: Option<String>,
+    },
+    /// One attachment was delivered to its picked SAF target (or failed).
+    /// The name is the hardened filename the dialog was prefilled with.
+    AttachmentSavedToUri(Result<String, String>),
+    /// The Save all batch finished in the picked SAF tree (or failed), with
+    /// the number of documents written.
+    AttachmentsSavedToTree(Result<usize, String>),
     Compose,
     /// Start a reply or forward from the open conversation.
     Reply,
     Forward,
-    /// A reply/forward prefill or a saved draft arrived from the API.
-    ComposeLoaded(Result<ComposeSeed, String>),
+    /// A reply/forward prefill or a saved draft arrived from the API. The
+    /// origin names the pane that asked for it, so closing the composer
+    /// returns there.
+    ComposeLoaded(crate::app::ComposeOrigin, Result<ComposeSeed, String>),
     /// A draft row was chosen from the Drafts folder.
     OpenDraft(OutboxId),
     ComposeField(ComposeField, String),
@@ -177,6 +215,22 @@ pub enum Message {
     ComposeDiscard,
     ComposeDiscarded(Result<ModelSnapshot, String>),
     ComposeClose,
+    /// The docked composer's collapse/expand chevron. Only meaningful while
+    /// the composer is docked under the reader; the draft itself is untouched.
+    ComposeCollapseToggled,
+    /// The split divider was pressed: a drag is active until Released.
+    ComposeDividerGrabbed,
+    /// The drag overlay reported a cursor y (reader-column coordinates).
+    ComposeDividerDragged {
+        y: f32,
+    },
+    /// The split divider drag ended.
+    ComposeDividerReleased,
+    /// The compose header's Back affordance: close the surface and return to
+    /// the pane it was opened from (the reader for reply/forward, the list for
+    /// new mail and drafts). Routes through the same close path, so a
+    /// non-empty form still auto-saves.
+    ComposeBack,
     AddAccount,
     /// The full-window settings screen was requested.
     Settings,

@@ -38,8 +38,22 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Desktop window icon decoding. PNG-only; the crate is already in the tree
 # through iced's `image` feature, so this adds no new build cost.
 image = { version = "0.25", default-features = false, features = ["png"] }
+# Native desktop file dialogs for attachment Save…/Save all. rfd has no
+# Android backend; that platform uses SAF instead. The XDG portal backend
+# renders each desktop environment's native dialog (KDE → Qt); the GTK3
+# default would show GNOME-style dialogs on KDE. Portal is async-only in
+# rfd, which suits the AsyncFileDialog call sites.
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Raw logcat bindings for the unified logger's Android writer.
 android_log-sys = "0.3"
 jni = "0.21"
+
+[dev-dependencies]
+# Drives real update tasks in tests: `into_stream` exposes a Task's stream so
+# a test can run exactly what the iced runtime would run — the send wiring
+# between the composer and the api otherwise stays unexercised.
+iced_runtime = { git = "https://github.com/Santuzius/iced", tag = "iced_android-v0.1.1" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros"] }

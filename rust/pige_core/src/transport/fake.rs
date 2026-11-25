@@ -29,6 +29,10 @@ pub struct FakeTransport {
     pub bodies: HashMap<String, HashMap<Uid, Vec<u8>>>,
     /// UIDs returned by every `search` call, for Sent-copy evidence tests.
     pub search_results: Vec<Uid>,
+    /// Folder name -> UIDs returned by `search` while that folder is selected.
+    /// Draft replace/delete tests script the copies a Message-ID search finds
+    /// in the Drafts folder without touching the Sent-copy default above.
+    pub search_results_by_folder: HashMap<String, Vec<Uid>>,
     /// When true, `search` fails, modelling an unverifiable APPEND.
     pub fail_search: bool,
     pub capabilities: Capabilities,
@@ -270,11 +274,15 @@ impl MailTransport for FakeTransport {
 
     async fn search(&mut self, query: &str) -> Result<Vec<Uid>, TransportError> {
         let folder = self.current.clone().unwrap_or_default();
-        self.search_calls.push((folder, query.to_string()));
+        self.search_calls.push((folder.clone(), query.to_string()));
         if self.fail_search {
             return Err(TransportError("search failed".to_string()));
         }
-        Ok(self.search_results.clone())
+        Ok(self
+            .search_results_by_folder
+            .get(&folder)
+            .cloned()
+            .unwrap_or_else(|| self.search_results.clone()))
     }
 
     async fn store_flags(&mut self, uids: &[Uid], flags: FlagOp) -> Result<(), TransportError> {
@@ -308,9 +316,20 @@ impl MailTransport for FakeTransport {
 
     async fn delete_messages(&mut self, uids: &[Uid]) -> Result<(), TransportError> {
         let folder = self.current_folder()?;
-        self.delete_calls.push((folder, uids.to_vec()));
+        let deleted: Vec<Uid> = uids.to_vec();
+        self.delete_calls.push((folder.clone(), deleted.clone()));
         if self.fail_mutation || self.fail_delete {
             return Err(TransportError("mutation failed".to_string()));
+        }
+        // Model a real server: `\Deleted` + expunge means later listings,
+        // searches, and body fetches no longer see the message.
+        if let Some(messages) = self.messages.get_mut(&folder) {
+            messages.retain(|message| !deleted.contains(&message.uid));
+        }
+        if let Some(bodies) = self.bodies.get_mut(&folder) {
+            for uid in deleted {
+                bodies.remove(&uid);
+            }
         }
         Ok(())
     }
@@ -326,6 +345,29 @@ impl MailTransport for FakeTransport {
         if self.fail_append.contains(folder) {
             return Err(TransportError(format!("append failed for {folder}")));
         }
+        // Model a real server: the appended message joins the folder under a
+        // fresh UID, so later listings, searches over real contents, and body
+        // fetches see it. (Searches stay scripted; append does not invent
+        // matches for them.)
+        let next = self
+            .messages
+            .get(folder)
+            .map(|messages| messages.iter().map(|m| m.uid.0).max().unwrap_or(0) + 1)
+            .unwrap_or(1);
+        let header = crate::mail::parse::parse_header_block(message).unwrap_or_default();
+        self.messages
+            .entry(folder.to_string())
+            .or_default()
+            .push(RemoteMessage {
+                uid: Uid(next),
+                header,
+                flags,
+                size: message.len() as u32,
+            });
+        self.bodies
+            .entry(folder.to_string())
+            .or_default()
+            .insert(Uid(next), message.to_vec());
         Ok(())
     }
 }

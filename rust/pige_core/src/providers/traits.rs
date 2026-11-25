@@ -119,6 +119,55 @@ pub trait SubmissionService: Send {
     ) -> Result<(), ProviderError>;
 }
 
+/// Provider-side draft persistence: create, update, delete, list.
+///
+/// One implementation per backend. Sending still goes through
+/// [`SubmissionService`]; this trait only stores and retrieves drafts, and its
+/// identities are the keys later two-way sync reconciles on.
+#[async_trait]
+pub trait DraftService: Send {
+    /// Store a new draft, returning its provider identity.
+    async fn create_draft(
+        &mut self,
+        draft: &super::types::DraftPayload,
+        ctx: &OperationContext,
+    ) -> Result<super::types::DraftIdentity, ProviderError>;
+
+    /// Replace an existing provider draft with new content, returning the
+    /// (possibly changed) identity of the stored copy.
+    async fn update_draft(
+        &mut self,
+        identity: &super::types::DraftIdentity,
+        draft: &super::types::DraftPayload,
+        ctx: &OperationContext,
+    ) -> Result<super::types::DraftIdentity, ProviderError>;
+
+    /// Remove a stored draft. Deleting an already-absent draft is success.
+    async fn delete_draft(
+        &mut self,
+        identity: &super::types::DraftIdentity,
+        ctx: &OperationContext,
+    ) -> Result<(), ProviderError>;
+
+    /// Every draft the provider currently stores for the account.
+    async fn list_drafts(
+        &mut self,
+        ctx: &OperationContext,
+    ) -> Result<Vec<super::types::ProviderDraft>, ProviderError>;
+
+    /// Fetch one stored draft's RFC 5322 bytes for a pull merge.
+    ///
+    /// Returns `None` when the draft no longer exists on the provider — it was
+    /// deleted between a listing and this fetch. Adapters whose native store
+    /// holds no raw MIME rebuild the bytes around the draft's own Message-ID,
+    /// so a later push replaces the same provider copy.
+    async fn fetch_draft(
+        &mut self,
+        identity: &super::types::DraftIdentity,
+        ctx: &OperationContext,
+    ) -> Result<Option<Vec<u8>>, ProviderError>;
+}
+
 /// Paged access to one contact source.
 #[async_trait]
 pub trait AddressBookService: Send {
@@ -144,6 +193,7 @@ pub struct ProviderSession {
     pub sync: Option<Box<dyn SyncService>>,
     pub mutations: Option<Box<dyn MutationService>>,
     pub submission: Option<Box<dyn SubmissionService>>,
+    pub drafts: Option<Box<dyn DraftService>>,
     pub address_book: Option<Box<dyn AddressBookService>>,
 }
 
@@ -159,6 +209,7 @@ impl ProviderSession {
             sync: None,
             mutations: None,
             submission: None,
+            drafts: None,
             address_book: None,
         }
     }
@@ -195,6 +246,12 @@ impl ProviderSession {
             .ok_or_else(|| ProviderError::unsupported("submission"))
     }
 
+    pub fn drafts_service(&mut self) -> Result<&mut Box<dyn DraftService>, ProviderError> {
+        self.drafts
+            .as_mut()
+            .ok_or_else(|| ProviderError::unsupported("drafts"))
+    }
+
     pub fn address_book_service(
         &mut self,
     ) -> Result<&mut Box<dyn AddressBookService>, ProviderError> {
@@ -214,6 +271,7 @@ impl fmt::Debug for ProviderSession {
             .field("sync", &self.sync.is_some())
             .field("mutations", &self.mutations.is_some())
             .field("submission", &self.submission.is_some())
+            .field("drafts", &self.drafts.is_some())
             .field("address_book", &self.address_book.is_some())
             .finish()
     }

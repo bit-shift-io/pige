@@ -117,6 +117,23 @@ pub trait Opener: Send + Sync {
     fn open_url(&self, url: &str) -> Result<()>;
 }
 
+/// The Android SAF document picker for attachment saves. The core never
+/// selects an adapter itself — callers hand one in, and tests script a fake.
+pub trait DocumentPicker: Send + Sync {
+    /// Launch the system create-document picker for one attachment. `request`
+    /// is echoed back with the picked target, so a result for a superseded
+    /// dialog can be dropped.
+    fn request_create_document(&self, request: &str, filename: &str, mime: &str) -> Result<()>;
+
+    /// Launch the system open-document-tree picker for Save all.
+    fn request_open_tree(&self, request: &str) -> Result<()>;
+
+    /// Write `bytes` to a SAF target in one call. A create-document target is
+    /// written in place; a tree target receives a document named `name`.
+    /// Targets are used once and never stored.
+    fn write_to_uri(&self, uri: &str, name: &str, mime: &str, bytes: &[u8]) -> Result<()>;
+}
+
 /// Builds network transports for one account. Kept in the platform layer so
 /// password lookup, TLS setup, and future OAuth refresh stay out of the API
 /// state; tests inject a scripted fake.

@@ -20,7 +20,7 @@ use crate::account::Account;
 use crate::mail::{Address, MAX_ATTACHMENT_BYTES};
 use crate::providers::{
     ErrorKind, OperationContext, OperationId, PreparedSubmission, ProviderError, ProviderId,
-    ReconcileOutcome, SentCopyPolicy, SubmissionAttachment, SubmissionOutcome, SubmissionReceipt,
+    ReconcileOutcome, SubmissionAttachment, SubmissionOutcome, SubmissionReceipt,
     SubmissionRequest, SubmissionService,
 };
 use crate::store::{Store, StoreError};
@@ -336,6 +336,9 @@ async fn process_queued(
                 reference: None,
             })
         }),
+        // A row that was a pushed draft carries its provider draft identity
+        // through the whole submission so finalize can clean the copy up.
+        draft: draft_identity_of(entry),
     };
 
     let prepared = match service.prepare(&request, ctx).await {
@@ -488,12 +491,6 @@ async fn finalize_accepted(
         return Ok(());
     }
 
-    if service.sent_copy_policy() == SentCopyPolicy::ServerManaged {
-        store.mark_outbox_complete(&entry.id)?;
-        report.sent += 1;
-        return Ok(());
-    }
-
     let request = match request_from_entry(store, entry, true) {
         Ok(request) => request,
         Err(error) => {
@@ -512,6 +509,9 @@ async fn finalize_accepted(
         return Ok(());
     }
 
+    // Finalize runs for every provider: a client-managed Sent copy is appended
+    // here, and a provider-managed one still needs the superseded server draft
+    // removed. Each adapter decides what its policy implies.
     match service
         .finalize_sent(&request, &receipt_of(entry, &request), ctx)
         .await
@@ -565,12 +565,9 @@ async fn finish_accepted(
         observer.accepted(entry, &receipt);
     }
 
-    if service.sent_copy_policy() == SentCopyPolicy::ServerManaged {
-        store.mark_outbox_complete(&entry.id)?;
-        report.sent += 1;
-        return Ok(());
-    }
-
+    // Finalize runs for every provider (see the reconcile path): the Sent-copy
+    // append is policy-dependent, but removing a superseded server draft is
+    // not.
     if ctx.ensure_active().is_err() {
         report.sent_local += 1;
         return Ok(());
@@ -610,12 +607,28 @@ fn request_from_entry(
             reference: None,
         })
     });
+    // A row that was a pushed draft keeps its provider draft identity through
+    // the whole submission, so finalize can remove the obsolete copy.
+    let draft = draft_identity_of(entry);
     Ok(SubmissionRequest {
         operation: entry.operation_id.clone(),
         message: entry.message.clone(),
         attachments,
         prepared,
+        draft,
     })
+}
+
+/// The provider draft identity a row carries into its submission, if any.
+fn draft_identity_of(entry: &OutboxEntry) -> Option<crate::providers::DraftIdentity> {
+    entry
+        .draft
+        .identity()
+        .map(|(remote_id, folder)| crate::providers::DraftIdentity {
+            remote_id: remote_id.to_string(),
+            folder: folder.to_string(),
+            provider_updated_at: entry.draft.provider_updated_at,
+        })
 }
 
 fn receipt_of(entry: &OutboxEntry, request: &SubmissionRequest) -> SubmissionReceipt {

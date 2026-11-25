@@ -173,7 +173,7 @@ fn header(meta: &MessageMetadata) -> MessageHeader {
     }
 }
 
-fn addresses(recipients: &[Recipient]) -> Vec<Address> {
+pub(crate) fn addresses(recipients: &[Recipient]) -> Vec<Address> {
     recipients
         .iter()
         .filter(|recipient| !recipient.address.trim().is_empty())

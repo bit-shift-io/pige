@@ -71,8 +71,14 @@ pub fn chip<'a>(label: &str, selected: bool, on_press: Message) -> Element<'a, M
         .into()
 }
 
-/// A file chip shown under a message: glyph, file name and human size.
-pub fn attachment_chip<'a>(name: &str, size: u64, on_press: Message) -> Element<'a, Message> {
+/// A file chip shown under a message: glyph, file name and human size, plus a
+/// trailing "Save…" action that opens the native save dialog.
+pub fn attachment_chip<'a>(
+    name: &str,
+    size: u64,
+    on_press: Message,
+    on_save: Message,
+) -> Element<'a, Message> {
     let palette = theme::active();
     let name_style = palette.role(TextRole::LabelLarge);
     let size_style = palette.role(TextRole::LabelMedium);
@@ -87,13 +93,56 @@ pub fn attachment_chip<'a>(name: &str, size: u64, on_press: Message) -> Element<
     .spacing(palette.space.sm)
     .align_y(Alignment::Center);
 
-    button(
+    let open = button(
         container(content)
             .padding([0.0, palette.space.md])
             .center_y(palette.metrics.chip_height.max(name_style.line_height)),
     )
     .padding(0)
-    .style(move |_, status| {
+    .style(attachment_chip_style(palette))
+    .on_press(on_press);
+
+    let save_glyph = text(icons::glyph(icons::SAVE_AS))
+        .font(icons::FONT)
+        .size(palette.metrics.small_icon_size)
+        .color(palette.on_surface_variant);
+    let save = button(
+        container(save_glyph)
+            .padding([0.0, palette.space.sm])
+            .center_y(palette.metrics.chip_height.max(name_style.line_height)),
+    )
+    .padding(0)
+    .style(attachment_chip_style(palette))
+    .on_press(on_save);
+
+    let tip = container(styled_text(
+        "Save…",
+        palette.role(TextRole::LabelSmall),
+        palette.on_inverse_surface,
+    ))
+    .padding([palette.space.xs, palette.space.sm])
+    .style(move |_| container::Style {
+        background: Some(palette.inverse_surface.into()),
+        text_color: Some(palette.on_inverse_surface),
+        border: iced::border::rounded(palette.radius.xs),
+        ..Default::default()
+    });
+
+    row![
+        open,
+        iced::widget::tooltip(save, tip, iced::widget::tooltip::Position::Top)
+            .gap(palette.space.xs)
+    ]
+    .spacing(palette.space.xs)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+/// The shared chip surface style for the open and Save… buttons.
+fn attachment_chip_style(
+    palette: theme::Palette,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(
@@ -108,9 +157,7 @@ pub fn attachment_chip<'a>(name: &str, size: u64, on_press: Message) -> Element<
             border: iced::border::rounded(palette.radius.sm),
             ..Default::default()
         }
-    })
-    .on_press(on_press)
-    .into()
+    }
 }
 
 /// Formats a byte count for an attachment chip.

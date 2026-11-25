@@ -307,6 +307,7 @@ async fn live_proton_send_requires_explicit_opt_in() {
         message,
         attachments: Vec::new(),
         prepared: None,
+        draft: None,
     };
     let prepared = submission
         .prepare(&request, &ctx)

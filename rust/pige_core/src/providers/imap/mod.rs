@@ -7,6 +7,7 @@
 //! [`ImapMailbox`] `MailboxService`. Sync, mutations, and submission arrive in
 //! later tasks; for now the session advertises mailbox access only.
 
+pub mod drafts;
 pub mod identity;
 pub mod mailbox;
 pub mod mutations;
@@ -36,6 +37,7 @@ use crate::transport::{
     UidRange,
 };
 
+pub use drafts::ImapDrafts;
 pub use mailbox::ImapMailbox;
 pub use mutations::ImapMutations;
 pub use submission::ImapSubmission;
@@ -184,6 +186,10 @@ impl ProviderFactory for ImapProviderFactory {
             server,
         )));
         session.submission = Some(Box::new(ImapSubmission::new(
+            self.transports.clone(),
+            account.clone(),
+        )));
+        session.drafts = Some(Box::new(ImapDrafts::new(
             self.transports.clone(),
             account.clone(),
         )));

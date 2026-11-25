@@ -15,15 +15,16 @@ use async_trait::async_trait;
 use common::legacy::LegacyV4;
 use pige_core::{
     Account, AccountId, Address, AuthKind, MailBackend, Security, ServerConfig, Store,
-    mail::{AttachmentDisposition, MAX_ATTACHMENT_BYTES},
+    mail::{AttachmentDisposition, MAX_ATTACHMENT_BYTES, MessageHeader},
     platform::{
         CredentialStore,
         fake::{FakeCredentials, FakeTransportFactory},
     },
     providers::{
-        ErrorKind, IMAP_SMTP_PROVIDER, OperationContext, OperationId, PreparedSubmission,
-        ProviderError, ProviderId, ReconcileOutcome, SentCopyPolicy, SubmissionAttachment,
-        SubmissionOutcome, SubmissionReceipt, SubmissionRequest, SubmissionService,
+        DraftPayload, DraftService, ErrorKind, IMAP_SMTP_PROVIDER, OperationContext, OperationId,
+        PreparedSubmission, ProviderError, ProviderId, ReconcileOutcome, SentCopyPolicy,
+        SubmissionAttachment, SubmissionOutcome, SubmissionReceipt, SubmissionRequest,
+        SubmissionService,
     },
     send::{
         self, OutboxId, OutgoingMessage, SubmissionObserver, SubmissionState, build_mime,
@@ -92,6 +93,123 @@ fn part(id: &str, bytes: Vec<u8>) -> SubmissionAttachment {
         content_id: None,
         disposition: AttachmentDisposition::Attachment,
     }
+}
+
+/// The IMAP [`DraftService`] contract against the scripted transport: create
+/// APPENDs into the Drafts-role folder, update replaces, delete removes by
+/// Message-ID search, and list reports stored drafts with their identities.
+#[tokio::test]
+async fn imap_draft_service_creates_updates_deletes_and_lists() {
+    let transports = Arc::new(FakeTransportFactory::new());
+    transports.add_transport(
+        account().id,
+        FakeTransport {
+            folders: vec![pige_core::transport::RemoteFolder {
+                name: "Drafts".to_string(),
+                delimiter: Some("/".to_string()),
+                kind: pige_core::FolderKind::Drafts,
+                selectable: true,
+            }],
+            // A draft the server already holds (for the list) and a stale
+            // copy a Message-ID search finds (for replace and delete).
+            messages: [(
+                "Drafts".to_string(),
+                vec![pige_core::transport::RemoteMessage {
+                    uid: pige_core::mail::Uid(4),
+                    header: MessageHeader {
+                        message_id: Some("<server-draft@example.com>".to_string()),
+                        in_reply_to: None,
+                        references: Vec::new(),
+                        subject: "Server draft".to_string(),
+                        from: Vec::new(),
+                        to: Vec::new(),
+                        cc: Vec::new(),
+                        reply_to: Vec::new(),
+                        bcc: Vec::new(),
+                        date: 1_700_000_000,
+                        size: 128,
+                    },
+                    flags: Default::default(),
+                    size: 128,
+                }],
+            )]
+            .into_iter()
+            .collect(),
+            search_results_by_folder: [("Drafts".to_string(), vec![pige_core::mail::Uid(2)])]
+                .into_iter()
+                .collect(),
+            ..FakeTransport::default()
+        },
+    );
+    let mut drafts = pige_core::providers::imap::ImapDrafts::new(transports.clone(), account());
+    let ctx = context();
+    let raw = b"Message-ID: <draft-1@example.com>\r\nSubject: d\r\n\r\nbody".to_vec();
+    let payload = |raw: Vec<u8>| DraftPayload {
+        message: message("d"),
+        raw,
+    };
+
+    // Create: APPEND into the Drafts-role folder, carrying the draft flag, and
+    // the identity is the Message-ID itself.
+    let identity = drafts
+        .create_draft(&payload(raw.clone()), &ctx)
+        .await
+        .expect("create draft");
+    assert_eq!(identity.remote_id, "<draft-1@example.com>");
+    assert_eq!(identity.folder, "Drafts");
+    let transport = transports.transport(&account().id).await.unwrap();
+    assert_eq!(transport.append_calls[0].0, "Drafts");
+    assert!(transport.append_calls[0].2.draft);
+
+    // List: the server's drafts are reported with their Message-IDs and the
+    // provider timestamps the headers carry — the pre-existing server draft
+    // and the copy the create just appended.
+    let listed = drafts.list_drafts(&ctx).await.expect("list drafts");
+    assert_eq!(listed.len(), 2);
+    let server_copy = listed
+        .iter()
+        .find(|draft| draft.message_id.as_deref() == Some("<server-draft@example.com>"))
+        .expect("the pre-existing server draft is listed");
+    assert_eq!(server_copy.identity.folder, "Drafts");
+    assert_eq!(
+        server_copy.identity.provider_updated_at,
+        Some(1_700_000_000)
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|draft| draft.message_id.as_deref() == Some("<draft-1@example.com>")),
+        "the created draft is listed once it is on the server"
+    );
+
+    // Update: replace — the fresh copy is appended and the copy found before
+    // the append is deleted, never the new one.
+    let replaced = drafts
+        .update_draft(&identity, &payload(raw.clone()), &ctx)
+        .await
+        .expect("update draft");
+    assert_eq!(replaced.remote_id, "<draft-1@example.com>");
+    let transport = transports.transport(&account().id).await.unwrap();
+    assert_eq!(transport.append_calls.len(), 2);
+    assert!(
+        transport.search_calls.iter().any(|(folder, query)| {
+            folder == "Drafts" && query.contains("<draft-1@example.com>")
+        })
+    );
+    assert!(
+        transport
+            .delete_calls
+            .contains(&("Drafts".to_string(), vec![pige_core::mail::Uid(2)]))
+    );
+
+    // Delete: the copy is found by Message-ID and removed; deleting again is
+    // still a success when the folder holds nothing more.
+    drafts
+        .delete_draft(&replaced, &ctx)
+        .await
+        .expect("delete draft");
+    let transport = transports.transport(&account().id).await.unwrap();
+    assert_eq!(transport.delete_calls.len(), 2);
 }
 
 /// A scripted submission service with precise control over each transition.
@@ -244,8 +362,43 @@ async fn server_managed_sent_never_appends() {
 
     assert_eq!(report.sent, 1);
     assert_eq!(service.submit_calls, 1);
-    assert_eq!(service.finalize_calls, 0, "the provider owns the Sent copy");
-    assert!(service.finalized.is_empty());
+    assert_eq!(
+        service.finalize_calls, 1,
+        "finalize runs even when the provider owns the Sent copy, so a superseded draft is removed"
+    );
+    assert_eq!(service.finalized.len(), 1);
+    assert_eq!(
+        outbox_entry(&store, &id).unwrap().unwrap().state,
+        SubmissionState::Complete
+    );
+}
+
+#[tokio::test]
+async fn server_managed_accepted_row_retries_only_finalize() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir);
+    let id = queue_submission(&store, message("Retry server cleanup"), Vec::new()).unwrap();
+    let mut service = RecordingSubmission::default()
+        .policy(SentCopyPolicy::ServerManaged)
+        .fail_finalize(1);
+
+    let first = send::flush_provider_outbox(&store, &account(), &mut service, &context())
+        .await
+        .unwrap();
+    assert_eq!(first.sent_local, 1);
+    assert_eq!(service.finalize_calls, 1);
+    assert_eq!(
+        outbox_entry(&store, &id).unwrap().unwrap().state,
+        SubmissionState::Accepted,
+        "a failed cleanup keeps the accepted row for the next pass"
+    );
+
+    let second = send::flush_provider_outbox(&store, &account(), &mut service, &context())
+        .await
+        .unwrap();
+    assert_eq!(second.sent, 1);
+    assert_eq!(service.submit_calls, 1, "an accepted row is never resent");
+    assert_eq!(service.finalize_calls, 2, "only the cleanup is retried");
     assert_eq!(
         outbox_entry(&store, &id).unwrap().unwrap().state,
         SubmissionState::Complete
@@ -776,6 +929,7 @@ async fn sent_copy_append_is_not_repeated_when_evidence_exists() {
         operation: OperationId::new("op-1"),
         message: message("Already copied"),
         attachments: Vec::new(),
+        draft: None,
         prepared: Some(PreparedSubmission {
             version: 1,
             backend: ProviderId::from(IMAP_SMTP_PROVIDER),
@@ -826,6 +980,7 @@ async fn sent_copy_is_not_appended_when_evidence_cannot_be_checked() {
         operation: OperationId::new("op-1"),
         message: message("Unverifiable copy"),
         attachments: Vec::new(),
+        draft: None,
         prepared: Some(PreparedSubmission {
             version: 1,
             backend: ProviderId::from(IMAP_SMTP_PROVIDER),

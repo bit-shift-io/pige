@@ -5,6 +5,8 @@
 //! uses app-private storage, the Keystore, and the JNI bridge.
 
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pige_core::api;
 
@@ -500,6 +502,97 @@ pub(crate) fn apply_background_sync(enabled: bool, minutes: u16) {
 
 #[cfg(not(target_os = "android"))]
 pub(crate) fn apply_background_sync(_enabled: bool, _minutes: u16) {}
+
+/// The platform's attachment document picker: Android forwards to the SAF
+/// bridge. Desktop shells never ask for one — their save dialogs are rfd
+/// Tasks in the update layer, and a picked target never reaches this path.
+#[cfg(target_os = "android")]
+pub(crate) fn attachment_picker() -> Option<std::sync::Arc<dyn pige_core::platform::DocumentPicker>>
+{
+    Some(std::sync::Arc::new(
+        pige_core::platform::android::AndroidDocuments::new(),
+    ))
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn attachment_picker() -> Option<std::sync::Arc<dyn pige_core::platform::DocumentPicker>>
+{
+    None
+}
+
+/// A save dialog the platform picker must answer. Rust owns all save state;
+/// the bridge only echoes the request id back with the picked target, so a
+/// result for a superseded dialog can be dropped.
+///
+/// The registry lives outside `cfg(android)` so the dispatch decisions stay
+/// unit-testable on the host; the host build itself never launches a dialog,
+/// hence the dead-code allowance there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) enum PendingSave {
+    /// One chip's Save-as: the target receives this part's bytes.
+    Single {
+        message: pige_core::mail::MessageId,
+        part: String,
+        filename: String,
+        content_type: String,
+    },
+    /// The reader's Save all: the target receives every open message part.
+    All,
+}
+
+/// The single in-flight save dialog. A newer launch supersedes an older one;
+/// the older dialog's result is dropped when it arrives.
+static PENDING_SAVE: Mutex<Option<(String, PendingSave)>> = Mutex::new(None);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+static NEXT_SAVE_REQUEST: AtomicU64 = AtomicU64::new(0);
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn next_save_request() -> String {
+    let request = NEXT_SAVE_REQUEST.fetch_add(1, Ordering::Relaxed);
+    format!("attachment-save-{request}")
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn record_pending_save(request: String, pending: PendingSave) {
+    *PENDING_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((request, pending));
+}
+
+/// Take the pending save only when it matches `request`. A result for a
+/// superseded dialog leaves the current request untouched.
+pub(crate) fn take_pending_save(request: &str) -> Option<PendingSave> {
+    let mut pending = PENDING_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match pending.as_ref() {
+        Some((pending_request, _)) if pending_request == request => {
+            pending.take().map(|(_, pending)| pending)
+        }
+        Some((pending_request, _)) => {
+            log::warn!("attachment save result for superseded request {pending_request} dropped");
+            None
+        }
+        None => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn pending_save_for_test() -> Option<(String, PendingSave)> {
+    PENDING_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) fn clear_pending_save_for_test() {
+    *PENDING_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
 
 /// Resolve the configuration root `$XDG_CONFIG_HOME/bitshift/pige`, falling
 /// back to `~/.config/bitshift/pige` and then a process-scoped temp directory,

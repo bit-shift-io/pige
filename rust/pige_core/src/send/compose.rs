@@ -10,7 +10,7 @@ use lettre::Message;
 use lettre::message::header::{ContentDisposition, ContentId, ContentType, MIME_VERSION_1_0};
 use lettre::message::{Mailbox, MultiPart, SinglePart};
 
-use crate::account::Account;
+use crate::account::{Account, AccountId};
 use crate::mail::{Address, AttachmentDisposition, MessageHeader, sender_display};
 use crate::providers::SubmissionAttachment;
 
@@ -194,7 +194,7 @@ pub fn build_mime_with_parts(
     message: &OutgoingMessage,
     attachments: &[SubmissionAttachment],
 ) -> Result<Vec<u8>, ComposeError> {
-    build_mime_inner(from, message, attachments, None, false)
+    build_mime_inner(from, message, attachments, None, false, true)
 }
 
 /// Render the bytes offered to a provider whose API derives the envelope from
@@ -210,7 +210,24 @@ pub fn build_mime_with_parts_for_api(
     attachments: &[SubmissionAttachment],
     message_id: &str,
 ) -> Result<Vec<u8>, ComposeError> {
-    build_mime_inner(from, message, attachments, Some(message_id), true)
+    build_mime_inner(from, message, attachments, Some(message_id), true, true)
+}
+
+/// Render the bytes stored in a provider's Drafts folder.
+///
+/// A draft differs from a submission in two deliberate ways: it may have no
+/// recipients yet (a compose window is saved before anyone is addressed), and
+/// the `Bcc` header is kept, because the draft is private to the user and they
+/// need their own blind recipients back when they reopen it. `message_id` pins
+/// the RFC 5322 identity across edits so every push replaces the same provider
+/// draft; `None` lets a first save generate one.
+pub fn build_mime_for_draft(
+    from: &Address,
+    message: &OutgoingMessage,
+    attachments: &[SubmissionAttachment],
+    message_id: Option<&str>,
+) -> Result<Vec<u8>, ComposeError> {
+    build_mime_inner(from, message, attachments, message_id, true, false)
 }
 
 fn build_mime_inner(
@@ -219,9 +236,10 @@ fn build_mime_inner(
     attachments: &[SubmissionAttachment],
     message_id: Option<&str>,
     keep_bcc: bool,
+    require_recipients: bool,
 ) -> Result<Vec<u8>, ComposeError> {
     let recipient_count = message.to.len() + message.cc.len() + message.bcc.len();
-    if recipient_count == 0 {
+    if require_recipients && recipient_count == 0 {
         return Err(ComposeError::NoRecipients);
     }
 
@@ -324,6 +342,31 @@ pub fn raw_message_id(raw: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+/// Rebuild a plain-text compose message from stored RFC 5322 bytes.
+///
+/// The pull half of draft sync uses this to turn a provider's stored bytes
+/// back into an editable compose message: headers decode through the same
+/// parser the reader uses, and the body keeps the plain-text compose posture
+/// (an HTML-only body is reduced to its visible text). Returns `None` for
+/// bytes without a plausible header block.
+pub(crate) fn message_from_raw(account_id: &AccountId, raw: &[u8]) -> Option<OutgoingMessage> {
+    let header = crate::mail::parse::parse_header_block(raw).ok()?;
+    let (html, plain) = crate::mail::parse::body_parts(raw);
+    let body = plain
+        .or_else(|| html.as_deref().map(mail_parser::html_to_text))
+        .unwrap_or_default();
+    Some(OutgoingMessage {
+        account_id: account_id.clone(),
+        to: header.to,
+        cc: header.cc,
+        bcc: header.bcc,
+        subject: header.subject,
+        body,
+        in_reply_to: header.in_reply_to,
+        references: header.references,
+    })
 }
 
 fn mailbox(address: &Address) -> Result<Mailbox, ComposeError> {

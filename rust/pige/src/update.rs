@@ -8,7 +8,7 @@ use iced::{Subscription, Task};
 use pige_core::account::AccountId;
 use pige_core::api::{self, AccountInput, ConfigOutcome, ModelSnapshot};
 use pige_core::auth::{AuthAnswer, AuthChallenge, AuthProgress, AuthRequest};
-use pige_core::mail::{FolderId, FolderKind, ThreadId};
+use pige_core::mail::{AttachmentPart, FolderId, FolderKind, MessageId, ThreadId};
 use pige_core::platform::credentials_unavailable;
 use pige_core::providers::{
     AuthAttemptId, ContactSourceId, GMAIL_PROVIDER, PROTON_PROVIDER, ProviderId,
@@ -16,7 +16,7 @@ use pige_core::providers::{
 use pige_core::settings::{Settings, ThemeMode};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::app::{App, LearningConfirm};
+use crate::app::{App, COMPOSER_MIN_HEIGHT, ComposeOrigin, LearningConfirm, READER_MIN_HEIGHT};
 use crate::layout::Breakpoint;
 use crate::message::{AccountSaveResult, Message};
 use crate::screens::accounts::{AccountField, TestState};
@@ -311,6 +311,78 @@ impl App {
                     },
                 );
             }
+            Message::SaveAttachmentAs {
+                message,
+                part,
+                filename,
+                content_type,
+            } => return save_attachment_dialog(message, part, filename, content_type),
+            Message::SaveAttachmentChosen {
+                message,
+                part,
+                destination,
+            } => {
+                if let Some(destination) = destination {
+                    return Task::perform(
+                        async move { api::save_attachment_to(&message, &part, &destination).await },
+                        Message::AttachmentSaved,
+                    );
+                }
+            }
+            Message::AttachmentSaved(result) => match result {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    return self.show_toast(format!("Saved {name}."));
+                }
+                Err(error) => return self.show_toast(error),
+            },
+            Message::SaveAllAttachments => return save_all_folder_dialog(),
+            Message::SaveAllFolderChosen(directory) => {
+                if let Some(directory) = directory {
+                    let Some((message, parts)) = open_message_attachments(&self.snapshot) else {
+                        return Task::none();
+                    };
+                    return Task::perform(
+                        async move { api::save_attachments_to(&message, &parts, &directory).await },
+                        Message::AttachmentsSaved,
+                    );
+                }
+            }
+            Message::AttachmentsSaved(result) => match result {
+                Ok(paths) => {
+                    let count = paths.len();
+                    return self.show_toast(format!(
+                        "Saved {count} {}.",
+                        if count == 1 { "file" } else { "files" }
+                    ));
+                }
+                Err(error) => return self.show_toast(error),
+            },
+            Message::AttachmentDestinationPicked { request, uri } => {
+                let open = open_message_attachments(&self.snapshot);
+                return attachment_save_picked(
+                    crate::platform::attachment_picker(),
+                    request,
+                    uri,
+                    open,
+                );
+            }
+            Message::AttachmentSavedToUri(result) => match result {
+                Ok(name) => return self.show_toast(format!("Saved {name}.")),
+                Err(error) => return self.show_toast(error),
+            },
+            Message::AttachmentsSavedToTree(result) => match result {
+                Ok(count) => {
+                    return self.show_toast(format!(
+                        "Saved {count} {}.",
+                        if count == 1 { "file" } else { "files" }
+                    ));
+                }
+                Err(error) => return self.show_toast(error),
+            },
             Message::OpenAccounts => {
                 self.drawer_open = false;
                 self.settings_open = false;
@@ -778,6 +850,13 @@ impl App {
                         self.drawer_open = false;
                         self.accounts_open = false;
                         self.compose = Some(ComposeState::new(account));
+                        self.compose_origin = Some(ComposeOrigin::List);
+                        // A fresh compose is expanded and drag-free: a
+                        // replaced session's collapsed or stuck-drag state
+                        // must not leak into it.
+                        self.compose_collapsed = false;
+                        self.compose_dragging = false;
+                        self.compose_drag_y = None;
                         if let Some(compose) = self.compose.as_mut() {
                             return delivery_preview_task(compose);
                         }
@@ -789,11 +868,13 @@ impl App {
             }
             Message::Reply => return self.reply_or_forward(true),
             Message::Forward => return self.reply_or_forward(false),
-            Message::ComposeLoaded(result) => match result {
+            Message::ComposeLoaded(origin, result) => match result {
                 Ok(seed) => {
                     self.drawer_open = false;
                     self.accounts_open = false;
                     self.compose = Some(ComposeState::from_message(seed.message, seed.id));
+                    self.compose_origin = Some(origin);
+                    self.compose_collapsed = false;
                     if let Some(compose) = self.compose.as_mut() {
                         return delivery_preview_task(compose);
                     }
@@ -801,13 +882,18 @@ impl App {
                 Err(error) => return self.show_toast(error),
             },
             Message::OpenDraft(id) => {
-                return Task::perform(async move { api::draft(&id) }, |result| match result {
-                    Ok(Some(entry)) => Message::ComposeLoaded(Ok(ComposeSeed {
-                        id: Some(entry.id),
-                        message: entry.message,
-                    })),
-                    Ok(None) => Message::Error("Draft was not found.".to_string()),
-                    Err(error) => Message::Error(error),
+                return Task::perform(async move { api::draft(&id) }, |result| {
+                    Message::ComposeLoaded(
+                        ComposeOrigin::List,
+                        match result {
+                            Ok(Some(entry)) => Ok(ComposeSeed {
+                                id: Some(entry.id),
+                                message: entry.message,
+                            }),
+                            Ok(None) => Err("Draft was not found.".to_string()),
+                            Err(error) => Err(error),
+                        },
+                    )
                 });
             }
             Message::ComposeField(field, value) => {
@@ -925,7 +1011,41 @@ impl App {
                     compose.body.perform(action);
                 }
             }
-            Message::ComposeClose => return self.close_compose(),
+            Message::ComposeClose | Message::ComposeBack => return self.close_compose(),
+            Message::ComposeCollapseToggled => {
+                self.compose_collapsed = !self.compose_collapsed;
+            }
+            Message::ComposeDividerGrabbed => {
+                // Active, but anchored by the first move: the divider strip
+                // teleports under the cursor as the split changes, so deltas
+                // are only meaningful between consecutive move events.
+                self.compose_dragging = true;
+                self.compose_drag_y = None;
+            }
+            Message::ComposeDividerDragged { y } => {
+                if !self.compose_dragging {
+                    return Task::none();
+                }
+                let Some(last_y) = self.compose_drag_y else {
+                    // First move of the drag: seed the anchor, move nothing.
+                    self.compose_drag_y = Some(y);
+                    return Task::none();
+                };
+                self.compose_drag_y = Some(y);
+                let pane = self.reader_pane_height();
+                if pane <= 0.0 {
+                    return Task::none();
+                }
+                let delta = y - last_y;
+                let min_share = COMPOSER_MIN_HEIGHT / pane;
+                let max_share = ((pane - READER_MIN_HEIGHT) / pane).max(min_share);
+                self.compose_split =
+                    (self.compose_split - delta / pane).clamp(min_share, max_share);
+            }
+            Message::ComposeDividerReleased => {
+                self.compose_dragging = false;
+                self.compose_drag_y = None;
+            }
             Message::ComposeSend => {
                 let Some(compose) = self.compose.as_mut() else {
                     return Task::none();
@@ -951,12 +1071,22 @@ impl App {
                 }
                 compose.busy = true;
                 compose.notice = None;
-                return Task::perform(api::send_mail(message), Message::ComposeSent);
+                return match compose.id.clone() {
+                    // An existing draft sends in place: the same row becomes
+                    // the submission, so the draft disappears from Drafts (and
+                    // its provider copy is cleaned up after delivery) instead
+                    // of lingering as a never-sent draft.
+                    Some(id) => Task::perform(
+                        async move { api::send_draft(&id, message).await },
+                        Message::ComposeSent,
+                    ),
+                    None => Task::perform(api::send_mail(message), Message::ComposeSent),
+                };
             }
             Message::ComposeSent(result) => match result {
                 Ok(outcome) => {
                     self.apply_snapshot(outcome.snapshot);
-                    self.compose = None;
+                    self.dismiss_compose();
                     return self.show_toast(if outcome.queued {
                         "Message queued; it will send when you are online.".to_string()
                     } else {
@@ -1004,7 +1134,7 @@ impl App {
             }
             Message::ComposeSaved(result) => match result {
                 Ok(_) => {
-                    self.compose = None;
+                    self.dismiss_compose();
                     return self.show_toast("Draft saved.".to_string());
                 }
                 Err(error) => {
@@ -1016,9 +1146,7 @@ impl App {
                 }
             },
             Message::ComposeDiscard => {
-                if let Some(compose) = self.compose.take()
-                    && let Some(id) = compose.id
-                {
+                if let Some(id) = self.dismiss_compose().and_then(|compose| compose.id) {
                     return Task::perform(
                         async move { api::discard_draft(&id) },
                         Message::ComposeDiscarded,
@@ -1279,9 +1407,22 @@ impl App {
                 }
             },
             |result| {
-                Message::ComposeLoaded(result.map(|message| ComposeSeed { id: None, message }))
+                Message::ComposeLoaded(
+                    ComposeOrigin::Reader,
+                    result.map(|message| ComposeSeed { id: None, message }),
+                )
             },
         )
+    }
+
+    /// Remove the compose surface and forget where it was opened from.
+    /// Returns the removed state so callers can read it before it is gone.
+    fn dismiss_compose(&mut self) -> Option<ComposeState> {
+        self.compose_origin = None;
+        self.compose_collapsed = false;
+        self.compose_dragging = false;
+        self.compose_drag_y = None;
+        self.compose.take()
     }
 
     /// Close the compose surface. A non-empty form is saved as a draft through
@@ -1296,11 +1437,11 @@ impl App {
         // A send or save is already in flight; the Cancel action closes the
         // surface without starting a second one.
         if compose.busy {
-            self.compose = None;
+            self.dismiss_compose();
             return Task::none();
         }
         if compose.is_empty() {
-            self.compose = None;
+            self.dismiss_compose();
             return Task::none();
         }
         let outgoing = compose.outgoing();
@@ -1326,7 +1467,7 @@ impl App {
                 }
             }
             Err(_) => {
-                self.compose = None;
+                self.dismiss_compose();
                 Task::none()
             }
         }
@@ -1726,6 +1867,187 @@ fn snapshot_task(
     })
 }
 
+/// The open conversation's newest message id with its attachment descriptors,
+/// in MIME order, for Save all. Earlier messages carry no descriptors yet, so
+/// their bodies only ever expose the newest message's attachments.
+fn open_message_attachments(snapshot: &ModelSnapshot) -> Option<(MessageId, Vec<AttachmentPart>)> {
+    let detail = snapshot.selected_conversation.as_ref()?;
+    let latest = detail.messages.first()?;
+    if latest.attachments.is_empty() {
+        return None;
+    }
+    Some((latest.id.clone(), latest.attachments.clone()))
+}
+
+/// Native save dialogs (rfd). The dialogs run as iced Tasks so their results
+/// arrive as messages and never block `view()`. Android replaces this branch
+/// with the SAF equivalents in a later slice.
+#[cfg(not(target_os = "android"))]
+fn save_attachment_dialog(
+    message: MessageId,
+    part: String,
+    filename: String,
+    _content_type: String,
+) -> Task<Message> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .set_file_name(&filename)
+                .save_file()
+                .await
+                .map(|file| file.path().to_path_buf())
+        },
+        move |destination| Message::SaveAttachmentChosen {
+            message: message.clone(),
+            part: part.clone(),
+            destination,
+        },
+    )
+}
+
+/// The Save all folder picker. The chosen folder receives one file per
+/// attachment, overwriting existing files.
+#[cfg(not(target_os = "android"))]
+fn save_all_folder_dialog() -> Task<Message> {
+    Task::perform(
+        async move {
+            rfd::AsyncFileDialog::new()
+                .pick_folder()
+                .await
+                .map(|folder| folder.path().to_path_buf())
+        },
+        Message::SaveAllFolderChosen,
+    )
+}
+
+/// Android hands the save request to the SAF bridge. The picked target comes
+/// back as a core event; the bytes are then delivered in one bridge call.
+#[cfg(target_os = "android")]
+fn save_attachment_dialog(
+    message: MessageId,
+    part: String,
+    filename: String,
+    content_type: String,
+) -> Task<Message> {
+    match crate::platform::attachment_picker() {
+        Some(picker) => open_attachment_save_dialog(picker, message, part, filename, content_type),
+        None => Task::done(Message::Error(
+            "Saving attachments is unavailable.".to_string(),
+        )),
+    }
+}
+
+/// Android opens the SAF document-tree picker for Save all.
+#[cfg(target_os = "android")]
+fn save_all_folder_dialog() -> Task<Message> {
+    match crate::platform::attachment_picker() {
+        Some(picker) => open_save_all_tree_dialog(picker),
+        None => Task::done(Message::Error("Save all is unavailable.".to_string())),
+    }
+}
+
+/// Launch the SAF create-document picker for one attachment and remember the
+/// request, so the picked target can be paired with this part. The result
+/// arrives as a core event mapped to [`Message::AttachmentDestinationPicked`].
+/// Host builds never call this (their dialogs are rfd Tasks), but the dispatch
+/// tests do; hence the dead-code allowance there.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn open_attachment_save_dialog(
+    picker: std::sync::Arc<dyn pige_core::platform::DocumentPicker>,
+    message: MessageId,
+    part: String,
+    filename: String,
+    content_type: String,
+) -> Task<Message> {
+    let request = crate::platform::next_save_request();
+    if let Err(error) = picker.request_create_document(&request, &filename, &content_type) {
+        return Task::done(Message::Error(format!("open save dialog: {error}")));
+    }
+    crate::platform::record_pending_save(
+        request,
+        crate::platform::PendingSave::Single {
+            message,
+            part,
+            filename,
+            content_type,
+        },
+    );
+    Task::none()
+}
+
+/// Launch the SAF tree picker for Save all and remember the request. Host
+/// builds never call this; the dispatch tests do.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn open_save_all_tree_dialog(
+    picker: std::sync::Arc<dyn pige_core::platform::DocumentPicker>,
+) -> Task<Message> {
+    let request = crate::platform::next_save_request();
+    if let Err(error) = picker.request_open_tree(&request) {
+        return Task::done(Message::Error(format!("open Save all picker: {error}")));
+    }
+    crate::platform::record_pending_save(request, crate::platform::PendingSave::All);
+    Task::none()
+}
+
+/// Pair a SAF picker result with its pending request and schedule the bridge
+/// writes. A cancelled picker and a result for a superseded request write
+/// nothing; the picked target is used once and never stored.
+fn attachment_save_picked(
+    picker: Option<std::sync::Arc<dyn pige_core::platform::DocumentPicker>>,
+    request: String,
+    uri: Option<String>,
+    open: Option<(MessageId, Vec<AttachmentPart>)>,
+) -> Task<Message> {
+    let Some(picker) = picker else {
+        log::warn!("attachment save result ignored: no platform picker");
+        return Task::none();
+    };
+    let Some(pending) = crate::platform::take_pending_save(&request) else {
+        return Task::none();
+    };
+    let Some(uri) = uri else {
+        return Task::none();
+    };
+    match pending {
+        crate::platform::PendingSave::Single {
+            message,
+            part,
+            filename,
+            content_type,
+        } => {
+            let display = filename.clone();
+            Task::perform(
+                async move {
+                    api::save_attachment_to_uri(
+                        &message,
+                        &part,
+                        &uri,
+                        &filename,
+                        &content_type,
+                        picker.as_ref(),
+                    )
+                    .await
+                },
+                move |result| Message::AttachmentSavedToUri(result.map(|()| display)),
+            )
+        }
+        crate::platform::PendingSave::All => {
+            let Some((message, parts)) = open else {
+                // The conversation closed while the tree picker was open.
+                return Task::none();
+            };
+            Task::perform(
+                async move {
+                    api::save_attachments_to_tree(&message, &parts, &uri, picker.as_ref())
+                        .await
+                        .map(|()| parts.len())
+                },
+                Message::AttachmentsSavedToTree,
+            )
+        }
+    }
+}
+
 fn core_events() -> impl iced::futures::Stream<Item = Message> {
     use iced::futures::SinkExt;
 
@@ -1739,6 +2061,9 @@ fn core_events() -> impl iced::futures::Stream<Item = Message> {
                         let message = match event {
                             api::CoreEvent::Error(error) => Message::Error(error),
                             api::CoreEvent::BackPressed => Message::Back,
+                            api::CoreEvent::AttachmentDestinationPicked { request, uri } => {
+                                Message::AttachmentDestinationPicked { request, uri }
+                            }
                             _ => Message::Snapshot(api::snapshot()),
                         };
                         if output.send(message).await.is_err() {
@@ -1765,6 +2090,313 @@ fn core_events() -> impl iced::futures::Stream<Item = Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pending save request is process-global; dispatch tests take this
+    /// lock so parallel tests cannot supersede each other's dialogs.
+    static DISPATCH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A bridge that records the requests the dispatch layer makes. The real
+    /// Android picker forwards these to `PigeBridge`.
+    #[derive(Default)]
+    struct FakePicker {
+        calls: std::sync::Mutex<Vec<String>>,
+        fail_launch: bool,
+    }
+
+    impl FakePicker {
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl pige_core::platform::DocumentPicker for FakePicker {
+        fn request_create_document(
+            &self,
+            request: &str,
+            filename: &str,
+            mime: &str,
+        ) -> pige_core::platform::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("create {request} {filename} {mime}"));
+            if self.fail_launch {
+                Err("bridge down".into())
+            } else {
+                Ok(())
+            }
+        }
+
+        fn request_open_tree(&self, request: &str) -> pige_core::platform::Result<()> {
+            self.calls.lock().unwrap().push(format!("tree {request}"));
+            Ok(())
+        }
+
+        fn write_to_uri(
+            &self,
+            uri: &str,
+            name: &str,
+            mime: &str,
+            bytes: &[u8],
+        ) -> pige_core::platform::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("write {uri} {name} {mime} {}", bytes.len()));
+            Ok(())
+        }
+    }
+
+    fn picker() -> std::sync::Arc<dyn pige_core::platform::DocumentPicker> {
+        std::sync::Arc::new(FakePicker::default())
+    }
+
+    fn message_summary(id: &str, attachments: Vec<AttachmentPart>) -> api::MessageSummary {
+        api::MessageSummary {
+            id: MessageId(id.into()),
+            sender: "Ada".into(),
+            sender_email: "ada@example.com".into(),
+            to: "Me".into(),
+            date: 0,
+            snippet: String::new(),
+            flags: pige_core::mail::Flags::default(),
+            has_attachments: !attachments.is_empty(),
+            attachments,
+            body: Some(api::MessageBody::Loading),
+            signature: pige_core::providers::SignatureStatus::NotApplicable,
+        }
+    }
+
+    #[test]
+    fn launching_the_saf_save_dialog_records_the_request_and_names_the_file() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = std::sync::Arc::new(FakePicker::default());
+
+        let task = open_attachment_save_dialog(
+            picker.clone(),
+            MessageId("m1".into()),
+            "part-1".into(),
+            "report.pdf".into(),
+            "application/pdf".into(),
+        );
+
+        assert_eq!(task.units(), 0, "the picked target arrives as a core event");
+        let (request, pending) = crate::platform::pending_save_for_test().expect("pending save");
+        assert_eq!(
+            pending,
+            crate::platform::PendingSave::Single {
+                message: MessageId("m1".into()),
+                part: "part-1".into(),
+                filename: "report.pdf".into(),
+                content_type: "application/pdf".into(),
+            }
+        );
+        assert_eq!(
+            picker.calls(),
+            vec![format!("create {request} report.pdf application/pdf")]
+        );
+    }
+
+    #[test]
+    fn a_failed_launch_reports_an_error_and_records_nothing() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = std::sync::Arc::new(FakePicker {
+            fail_launch: true,
+            ..FakePicker::default()
+        });
+
+        let task = open_attachment_save_dialog(
+            picker,
+            MessageId("m1".into()),
+            "part-1".into(),
+            "report.pdf".into(),
+            "application/pdf".into(),
+        );
+
+        assert!(task.units() > 0, "the failure is surfaced as a message");
+        assert!(crate::platform::pending_save_for_test().is_none());
+    }
+
+    #[test]
+    fn a_cancelled_picker_drops_the_pending_save_without_writing() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = picker();
+        let _ = open_attachment_save_dialog(
+            picker.clone(),
+            MessageId("m1".into()),
+            "part-1".into(),
+            "report.pdf".into(),
+            "application/pdf".into(),
+        );
+        let (request, _) = crate::platform::pending_save_for_test().expect("pending save");
+
+        let task = attachment_save_picked(Some(picker), request, None, None);
+
+        assert_eq!(task.units(), 0, "a cancel writes nothing");
+        assert!(crate::platform::pending_save_for_test().is_none());
+    }
+
+    #[test]
+    fn a_result_for_a_superseded_request_is_dropped_but_keeps_the_current_one() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = picker();
+        let _ = open_attachment_save_dialog(
+            picker.clone(),
+            MessageId("m1".into()),
+            "part-1".into(),
+            "first.pdf".into(),
+            "application/pdf".into(),
+        );
+        let (stale, _) = crate::platform::pending_save_for_test().expect("first request");
+        let _ = open_attachment_save_dialog(
+            picker.clone(),
+            MessageId("m1".into()),
+            "part-1".into(),
+            "second.pdf".into(),
+            "application/pdf".into(),
+        );
+        let (current, _) = crate::platform::pending_save_for_test().expect("second request");
+        assert_ne!(stale, current);
+
+        let task = attachment_save_picked(
+            Some(picker.clone()),
+            stale,
+            Some("content://old".into()),
+            None,
+        );
+        assert_eq!(task.units(), 0, "the superseded result writes nothing");
+        let (kept, pending) = crate::platform::pending_save_for_test().expect("kept request");
+        assert_eq!(kept, current);
+        assert!(
+            matches!(pending, crate::platform::PendingSave::Single { filename, .. } if filename == "second.pdf")
+        );
+
+        let task =
+            attachment_save_picked(Some(picker), current, Some("content://new".into()), None);
+        assert!(task.units() > 0, "the current request's result saves");
+        assert!(crate::platform::pending_save_for_test().is_none());
+    }
+
+    #[test]
+    fn a_picked_target_schedules_the_single_attachment_write() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = picker();
+        let _ = open_attachment_save_dialog(
+            picker.clone(),
+            MessageId("m1".into()),
+            "part-1".into(),
+            "report.pdf".into(),
+            "application/pdf".into(),
+        );
+        let (request, _) = crate::platform::pending_save_for_test().expect("pending save");
+
+        let task =
+            attachment_save_picked(Some(picker), request, Some("content://picked".into()), None);
+
+        assert!(task.units() > 0, "the write rides a task");
+        assert!(crate::platform::pending_save_for_test().is_none());
+    }
+
+    #[test]
+    fn save_all_picked_schedules_every_attachment_of_the_open_message() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = std::sync::Arc::new(FakePicker::default());
+        let task = open_save_all_tree_dialog(picker.clone());
+        assert_eq!(task.units(), 0);
+        let (request, pending) = crate::platform::pending_save_for_test().expect("pending save");
+        assert_eq!(pending, crate::platform::PendingSave::All);
+        assert_eq!(picker.calls(), vec![format!("tree {request}")]);
+
+        let mut app = App::for_test();
+        app.snapshot.revision = 1;
+        app.snapshot.selected_conversation = Some(api::ConversationDetail {
+            thread_id: ThreadId("t".into()),
+            account_id: AccountId("acc".into()),
+            subject: "Quarterly report".into(),
+            messages: vec![message_summary(
+                "m1",
+                vec![AttachmentPart {
+                    part_id: "part-1".into(),
+                    filename: "report.pdf".into(),
+                    content_type: "application/pdf".into(),
+                    size: 17,
+                    content_id: None,
+                    disposition: pige_core::mail::AttachmentDisposition::Attachment,
+                }],
+            )],
+        });
+        let open = open_message_attachments(&app.snapshot);
+
+        let task =
+            attachment_save_picked(Some(picker), request, Some("content://tree".into()), open);
+
+        assert!(task.units() > 0, "the batch write rides a task");
+        assert!(crate::platform::pending_save_for_test().is_none());
+    }
+
+    #[test]
+    fn save_all_picked_without_an_open_conversation_writes_nothing() {
+        let _guard = DISPATCH_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::platform::clear_pending_save_for_test();
+        let picker = picker();
+        let _ = open_save_all_tree_dialog(picker.clone());
+        let (request, _) = crate::platform::pending_save_for_test().expect("pending save");
+
+        let task =
+            attachment_save_picked(Some(picker), request, Some("content://tree".into()), None);
+
+        assert_eq!(task.units(), 0, "nothing is saved without the parts");
+        assert!(crate::platform::pending_save_for_test().is_none());
+    }
+
+    #[test]
+    fn finished_android_saves_report_like_the_desktop_toasts() {
+        let mut app = App::for_test();
+        let _ = app.update(Message::AttachmentSavedToUri(Ok("report.pdf".into())));
+        assert!(
+            app.toast
+                .current
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("Saved report.pdf.")
+        );
+
+        let mut app = App::for_test();
+        let _ = app.update(Message::AttachmentsSavedToTree(Ok(2)));
+        assert!(
+            app.toast
+                .current
+                .as_ref()
+                .unwrap()
+                .1
+                .contains("Saved 2 files.")
+        );
+
+        let mut app = App::for_test();
+        let _ = app.update(Message::AttachmentSavedToUri(Err("write failed".into())));
+        assert_eq!(app.toast.current.as_ref().unwrap().1, "write failed");
+    }
 
     #[test]
     fn delayed_loading_snapshot_cannot_replace_newer_selection_or_back() {
@@ -2077,5 +2709,568 @@ mod tests {
         }];
         assert_eq!(app.junk_folder(&account), Some(FolderId("junk".into())));
         assert_eq!(app.junk_folder(&AccountId("other".into())), None);
+    }
+
+    /// A reply prefill as the API would deliver it, with no draft id.
+    fn reply_seed() -> ComposeSeed {
+        ComposeSeed {
+            id: None,
+            message: pige_core::send::OutgoingMessage {
+                account_id: AccountId("acc".into()),
+                to: vec![pige_core::mail::Address::new(None, "ada@example.com")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Re: Notes".into(),
+                body: "A reply body.".into(),
+                in_reply_to: Some("<original@example>".into()),
+                references: vec!["<original@example>".into()],
+            },
+        }
+    }
+
+    #[test]
+    fn reply_from_the_reader_returns_to_the_reader_on_close() {
+        let mut app = App::for_test();
+        app.snapshot.selected_conversation = Some(api::ConversationDetail {
+            thread_id: ThreadId("t".into()),
+            account_id: AccountId("acc".into()),
+            subject: "Notes".into(),
+            messages: vec![message_summary("m1", Vec::new())],
+        });
+
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::Reader,
+            Ok(reply_seed()),
+        ));
+        assert_eq!(
+            app.compose_origin,
+            Some(ComposeOrigin::Reader),
+            "a reply opened from the reader records the reader as its origin"
+        );
+
+        // Closing keeps the surface up while the prefill saves as a draft.
+        let task = app.update(Message::ComposeClose);
+        assert!(app.compose.is_some(), "the save is in flight");
+        assert!(
+            task.units() > 0,
+            "closing a non-empty form schedules a save"
+        );
+
+        let _ = app.update(Message::ComposeSaved(Ok(pige_core::send::OutboxId(
+            "d1".into(),
+        ))));
+        assert!(app.compose.is_none());
+        assert_eq!(app.compose_origin, None);
+        assert!(
+            app.snapshot.selected_conversation.is_some(),
+            "closing a reply must keep the reader open"
+        );
+    }
+
+    /// A saved draft as the API would deliver it, with its outbox id.
+    fn draft_seed() -> ComposeSeed {
+        ComposeSeed {
+            id: Some(pige_core::send::OutboxId("d1".into())),
+            message: pige_core::send::OutgoingMessage {
+                account_id: AccountId("acc".into()),
+                to: vec![pige_core::mail::Address::new(None, "ada@example.com")],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: "Notes".into(),
+                body: String::new(),
+                in_reply_to: None,
+                references: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_draft_opened_from_the_list_returns_to_the_list_on_close() {
+        let mut app = App::for_test();
+
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::List,
+            Ok(draft_seed()),
+        ));
+        assert!(app.compose.is_some());
+        assert_eq!(
+            app.compose_origin,
+            Some(ComposeOrigin::List),
+            "a draft opened from the list records the list as its origin"
+        );
+
+        // Closing keeps the surface up while the edit saves back to the draft.
+        let task = app.update(Message::ComposeClose);
+        assert!(app.compose.is_some(), "the save is in flight");
+        assert!(
+            task.units() > 0,
+            "closing a non-empty form schedules a save"
+        );
+
+        let _ = app.update(Message::ComposeSaved(Ok(pige_core::send::OutboxId(
+            "d1".into(),
+        ))));
+        assert!(app.compose.is_none());
+        assert_eq!(app.compose_origin, None);
+        assert!(
+            app.snapshot.selected_conversation.is_none(),
+            "closing a draft must return to the list, not the reader"
+        );
+    }
+
+    #[test]
+    fn a_new_compose_opens_from_the_list() {
+        let mut app = App::for_test();
+        app.selected_account = Some(AccountId("acc".into()));
+
+        let _ = app.update(Message::Compose);
+        assert!(app.compose.is_some(), "an account exists to compose from");
+        assert_eq!(
+            app.compose_origin,
+            Some(ComposeOrigin::List),
+            "new mail opens from the list"
+        );
+    }
+
+    #[test]
+    fn the_compose_back_action_closes_like_close() {
+        let mut app = App::for_test();
+        app.selected_account = Some(AccountId("acc".into()));
+        let _ = app.update(Message::Compose);
+        assert!(app.compose.is_some());
+
+        // An empty form closes immediately, exactly like the close action.
+        let task = app.update(Message::ComposeBack);
+        assert!(app.compose.is_none());
+        assert_eq!(app.compose_origin, None);
+        assert_eq!(task.units(), 0, "an empty form discards without saving");
+    }
+
+    #[test]
+    fn closing_a_compose_with_content_auto_saves_it() {
+        let mut app = App::for_test();
+        app.selected_account = Some(AccountId("acc".into()));
+        let _ = app.update(Message::Compose);
+        let _ = app.update(Message::ComposeField(
+            crate::screens::compose::ComposeField::Subject,
+            "Hello".into(),
+        ));
+
+        let task = app.update(Message::ComposeClose);
+        assert!(
+            app.compose.as_ref().is_some_and(|compose| compose.busy),
+            "the surface stays open while the draft saves"
+        );
+        assert!(task.units() > 0, "the save rides a task");
+
+        let _ = app.update(Message::ComposeSaved(Ok(pige_core::send::OutboxId(
+            "d1".into(),
+        ))));
+        assert!(app.compose.is_none());
+        assert!(
+            app.toast
+                .current
+                .as_ref()
+                .is_some_and(|(_, message)| message == "Draft saved."),
+            "the shared toast reports the save"
+        );
+    }
+
+    #[test]
+    fn closing_an_empty_compose_discards_it_immediately() {
+        let mut app = App::for_test();
+        app.selected_account = Some(AccountId("acc".into()));
+        let _ = app.update(Message::Compose);
+
+        let task = app.update(Message::ComposeClose);
+        assert!(app.compose.is_none());
+        assert_eq!(task.units(), 0, "an empty form discards without saving");
+    }
+
+    #[test]
+    fn save_all_collects_every_attachment_descriptor_of_the_open_message() {
+        let part = |part_id: &str, filename: &str| pige_core::mail::AttachmentPart {
+            part_id: part_id.into(),
+            filename: filename.into(),
+            content_type: "application/pdf".into(),
+            size: 3,
+            content_id: None,
+            disposition: pige_core::mail::AttachmentDisposition::Attachment,
+        };
+        let snapshot = ModelSnapshot {
+            selected_conversation: Some(api::ConversationDetail {
+                thread_id: ThreadId("t".into()),
+                account_id: AccountId("acc".into()),
+                subject: "s".into(),
+                messages: vec![api::MessageSummary {
+                    id: pige_core::mail::MessageId("m".into()),
+                    sender: "Ada".into(),
+                    sender_email: "ada@example.com".into(),
+                    to: "Me".into(),
+                    date: 0,
+                    snippet: String::new(),
+                    flags: pige_core::mail::Flags::default(),
+                    has_attachments: true,
+                    attachments: vec![part("1", "a.pdf"), part("2", "b.pdf")],
+                    body: None,
+                    signature: pige_core::providers::SignatureStatus::NotApplicable,
+                }],
+            }),
+            ..ModelSnapshot::default()
+        };
+
+        let (message, parts) =
+            open_message_attachments(&snapshot).expect("the open message's descriptors");
+        assert_eq!(message, pige_core::mail::MessageId("m".into()));
+        assert_eq!(parts, vec![part("1", "a.pdf"), part("2", "b.pdf")]);
+
+        // No open conversation: Save all has nothing to act on.
+        assert!(open_message_attachments(&ModelSnapshot::default()).is_none());
+    }
+
+    /// The api is process-global; api tests take this lock so parallel tests
+    /// cannot supersede each other's initialization.
+    static API_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn the_divider_drag_clamps_to_keep_both_panes_usable() {
+        let mut app = App::for_test();
+        app.size = iced::Size::new(900.0, 500.0);
+        app.compose = Some(ComposeState::new(AccountId("acc".into())));
+        // The first move seeds the anchor; the next applies its delta.
+        let _ = app.update(Message::ComposeDividerGrabbed);
+        let _ = app.update(Message::ComposeDividerDragged { y: 250.0 });
+        // Drag far past the bottom (y grows downward): the composer shrinks
+        // to its minimum, the reader takes the rest.
+        let _ = app.update(Message::ComposeDividerDragged { y: 10_000.0 });
+        let pane = app.reader_pane_height();
+        assert!((app.compose_split * pane - COMPOSER_MIN_HEIGHT).abs() < 0.5);
+        // Drag far past the top: the reader keeps its minimum, the composer
+        // takes the rest.
+        let _ = app.update(Message::ComposeDividerDragged { y: -10_000.0 });
+        assert!((app.compose_split * pane - (pane - READER_MIN_HEIGHT)).abs() < 0.5);
+        // Still grabbed: the move is clamped back to the composer minimum
+        // (the genuine hover-inertness pin is the released pair below).
+        let _ = app.update(Message::ComposeDividerDragged { y: 5.0 });
+        assert!((app.compose_split * pane - COMPOSER_MIN_HEIGHT).abs() < 0.5);
+        // A grab without a move, then release: later events are inert.
+        let _ = app.update(Message::ComposeDividerGrabbed);
+        let _ = app.update(Message::ComposeDividerReleased);
+        let before = app.compose_split;
+        let _ = app.update(Message::ComposeDividerDragged { y: 5.0 });
+        assert_eq!(
+            app.compose_split, before,
+            "dragging while released does nothing"
+        );
+        // A pane too short for both minima (200 < 160 + 120): the composer's
+        // minimum wins, and the clamp never divides by zero or panics.
+        let mut tiny = App::for_test();
+        tiny.size = iced::Size::new(900.0, 200.0);
+        tiny.compose = Some(ComposeState::new(AccountId("acc".into())));
+        let _ = tiny.update(Message::ComposeDividerGrabbed);
+        let _ = tiny.update(Message::ComposeDividerDragged { y: 100.0 });
+        let _ = tiny.update(Message::ComposeDividerDragged { y: 190.0 });
+        let pane = tiny.reader_pane_height();
+        assert!((tiny.compose_split * pane - COMPOSER_MIN_HEIGHT).abs() < 0.5);
+    }
+
+    #[test]
+    fn a_new_or_reopened_compose_starts_expanded() {
+        let mut app = App::for_test();
+        app.compose = Some(ComposeState::new(AccountId("acc".into())));
+        let _ = app.update(Message::ComposeCollapseToggled);
+        assert!(app.compose_collapsed);
+        // An empty form closes immediately (a non-empty one waits for its
+        // save); Back exercises the close path either way.
+        let compose = app.compose.as_mut().unwrap();
+        compose.to.clear();
+        compose.cc.clear();
+        compose.bcc.clear();
+        compose.subject.clear();
+        compose.body = iced::widget::text_editor::Content::new();
+        let _ = app.update(Message::ComposeBack);
+        assert!(app.compose.is_none());
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::List,
+            Ok(ComposeSeed {
+                id: None,
+                message: draft_message(AccountId("acc".into())),
+            }),
+        ));
+        assert!(app.compose.is_some());
+        assert!(!app.compose_collapsed, "a fresh compose starts expanded");
+    }
+
+    /// A conversation snapshot the docked-flow tests can select.
+    fn docked_conversation() -> pige_core::api::ConversationDetail {
+        use pige_core::api::ConversationDetail;
+        use pige_core::mail::ThreadId;
+        ConversationDetail {
+            thread_id: ThreadId("t".into()),
+            account_id: AccountId("acc".into()),
+            subject: "s".into(),
+            messages: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_dismissed_drag_does_not_leak_into_the_next_compose() {
+        let mut app = App::for_test();
+        app.compose = Some(ComposeState::new(AccountId("acc".into())));
+        let _ = app.update(Message::ComposeDividerGrabbed);
+        let _ = app.update(Message::ComposeDividerDragged { y: 250.0 });
+        // Dismiss mid-drag: an empty form closes immediately.
+        let _ = app.update(Message::ComposeBack);
+        assert!(app.compose.is_none());
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::List,
+            Ok(ComposeSeed {
+                id: None,
+                message: draft_message(AccountId("acc".into())),
+            }),
+        ));
+        assert!(
+            !app.compose_dragging,
+            "a stuck drag must not survive dismissal"
+        );
+        // Plain mouse movement over the column (no grab) never resizes.
+        let split = app.compose_split;
+        let _ = app.update(Message::ComposeDividerDragged { y: 300.0 });
+        let _ = app.update(Message::ComposeDividerDragged { y: 350.0 });
+        assert_eq!(app.compose_split, split, "hover without a grab is inert");
+    }
+
+    #[test]
+    fn a_new_compose_from_the_app_bar_starts_expanded() {
+        let mut app = App::for_test();
+        app.selected_account = Some(AccountId("acc".into()));
+        let _ = app.update(Message::Compose);
+        let _ = app.update(Message::ComposeCollapseToggled);
+        assert!(app.compose_collapsed);
+        // Compose again from the app bar: a fresh draft must not hide in a
+        // collapsed bar.
+        let _ = app.update(Message::Compose);
+        assert!(app.compose.is_some());
+        assert!(
+            !app.compose_collapsed,
+            "the replaced compose's collapsed state is not inherited"
+        );
+    }
+
+    #[test]
+    fn sending_while_docked_keeps_the_reader_open() {
+        let mut app = App::for_test();
+        app.snapshot.selected_conversation = Some(docked_conversation());
+        app.compose = Some(ComposeState::new(AccountId("acc".into())));
+        assert!(app.compose_is_docked(Breakpoint::Expanded));
+
+        // The send result carries the API's snapshot, which still names the
+        // open conversation (sending never touches the selection): the
+        // reader above must survive the composer's dismissal.
+        let outcome = pige_core::api::SendOutcome {
+            snapshot: app.snapshot.clone(),
+            queued: false,
+        };
+        let _ = app.update(Message::ComposeSent(Ok(outcome)));
+
+        assert!(app.compose.is_none(), "the composer is dismissed");
+        assert!(
+            app.snapshot.selected_conversation.is_some(),
+            "the reader above stays open"
+        );
+        assert!(
+            !app.compose_is_docked(Breakpoint::Expanded),
+            "no composer, no dock"
+        );
+    }
+
+    #[tokio::test]
+    async fn reader_back_while_docked_returns_to_a_full_pane_composer() {
+        let _guard = API_LOCK.lock().await;
+        let _harness = ApiHarness::new();
+        let mut app = App::for_test();
+        app.snapshot.unified_selected = true;
+        app.snapshot.selected_conversation = Some(docked_conversation());
+        app.compose = Some(ComposeState::new(AccountId("acc".into())));
+        assert!(app.compose_is_docked(Breakpoint::Expanded));
+
+        let task = app.update(Message::ConversationBack);
+        drive(&mut app, task).await;
+
+        assert!(
+            app.snapshot.selected_conversation.is_none(),
+            "the reader closed"
+        );
+        assert!(
+            app.compose.is_some(),
+            "the draft survives the reader closing"
+        );
+        assert!(
+            !app.compose_is_docked(Breakpoint::Expanded),
+            "without a conversation the composer is a full pane again"
+        );
+    }
+
+    #[tokio::test]
+    async fn back_while_docked_closes_with_autosave() {
+        let _guard = API_LOCK.lock().await;
+        let harness = ApiHarness::new();
+        let account = harness.add_account().await;
+        let mut app = App::for_test();
+        app.snapshot.selected_conversation = Some(docked_conversation());
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::Reader,
+            Ok(ComposeSeed {
+                id: None,
+                message: draft_message(account),
+            }),
+        ));
+        assert!(app.compose_is_docked(Breakpoint::Expanded));
+
+        // Back from the docked composer goes through the same close path:
+        // the typed text is saved, the reader above stays.
+        let task = app.update(Message::Back);
+        drive(&mut app, task).await;
+
+        assert!(app.compose.is_none());
+        assert!(
+            app.snapshot.selected_conversation.is_some(),
+            "Back closed the composer, not the reader"
+        );
+        assert!(
+            !api::list_drafts().unwrap().is_empty(),
+            "the typed text was auto-saved as a draft"
+        );
+    }
+
+    /// Run a task exactly as the iced runtime would, feeding every output
+    /// message back through `update`.
+    async fn drive(app: &mut App, task: Task<Message>) {
+        use futures::StreamExt;
+        use iced_runtime::task::into_stream;
+        let Some(stream) = into_stream(task) else {
+            return;
+        };
+        futures::pin_mut!(stream);
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let _ = app.update(message);
+            }
+        }
+    }
+
+    /// An initialized api against fake transports, mirroring the harness the
+    /// `pige_core` outbox tests use.
+    struct ApiHarness {
+        dir: tempfile::TempDir,
+    }
+
+    impl ApiHarness {
+        fn new() -> Self {
+            use pige_core::platform::fake::{
+                FakeBackupStore, FakeCredentials, FakeNotifier, FakeOpener, FakeTransportFactory,
+            };
+            let dir = tempfile::TempDir::new().unwrap();
+            let credentials = std::sync::Arc::new(FakeCredentials::default());
+            let factory = std::sync::Arc::new(FakeTransportFactory::default());
+            api::reset_for_tests();
+            api::init(api::Config {
+                data_dir: dir.path().join("data"),
+                cache_dir: dir.path().join("cache"),
+                config_dir: dir.path().join("config"),
+                providers: std::sync::Arc::new(pige_core::providers::imap::imap_registry(
+                    factory.clone(),
+                    credentials.clone(),
+                )),
+                credentials,
+                notifier: std::sync::Arc::new(FakeNotifier::default()),
+                opener: std::sync::Arc::new(FakeOpener::default()),
+                transport: factory.clone(),
+                backups: std::sync::Arc::new(FakeBackupStore::new()),
+                auth: None,
+            })
+            .unwrap();
+            Self { dir }
+        }
+
+        async fn add_account(&self) -> pige_core::account::AccountId {
+            let snapshot = api::add_account(AccountInput {
+                label: "Personal".to_string(),
+                email: "ada@example.com".to_string(),
+                display_name: "Ada Lovelace".to_string(),
+                username: "ada@example.com".to_string(),
+                password: "secret".to_string(),
+                imap: pige_core::ServerConfig {
+                    host: "imap.example.com".to_string(),
+                    port: 993,
+                    security: pige_core::Security::Tls,
+                },
+                smtp: pige_core::ServerConfig {
+                    host: "smtp.example.com".to_string(),
+                    port: 465,
+                    security: pige_core::Security::Tls,
+                },
+            })
+            .await
+            .unwrap();
+            snapshot.accounts[0].id.clone()
+        }
+    }
+
+    fn draft_message(account: pige_core::account::AccountId) -> pige_core::send::OutgoingMessage {
+        pige_core::send::OutgoingMessage {
+            account_id: account,
+            to: vec![pige_core::mail::Address::new(None, "charles@example.com")],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: "A saved draft".to_string(),
+            body: "Body of the draft.".to_string(),
+            in_reply_to: None,
+            references: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sending_a_draft_from_the_composer_sends_the_draft_row_in_place() {
+        let _guard = API_LOCK.lock().await;
+        let harness = ApiHarness::new();
+        let account = harness.add_account().await;
+        let draft_id = api::save_draft(draft_message(account.clone())).unwrap();
+
+        let mut app = App::for_test();
+        let entry = api::draft(&draft_id).unwrap().expect("the saved draft");
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::List,
+            Ok(ComposeSeed {
+                id: Some(entry.id),
+                message: entry.message,
+            }),
+        ));
+        assert!(app.compose.is_some());
+
+        // Send from the open composer and run the task the runtime would run.
+        let task = app.update(Message::ComposeSend);
+        drive(&mut app, task).await;
+
+        // The draft row itself became the submission: it left the Drafts
+        // list, and no second row was created for the same message.
+        assert!(
+            api::list_drafts().unwrap().is_empty(),
+            "sending a draft must send the draft row in place, not leave it behind"
+        );
+        let store = pige_core::Store::open(harness.dir.path().join("data").join(api::DB_FILE_NAME))
+            .unwrap();
+        store.migrate().unwrap();
+        let entry = store
+            .outbox_entry(&draft_id)
+            .unwrap()
+            .expect("the draft row survives as the submission");
+        assert_ne!(
+            entry.state,
+            pige_core::send::SubmissionState::Draft,
+            "the row must have left the draft state: {:?}",
+            entry.state
+        );
+        assert!(app.compose.is_none(), "the composer closes after the send");
     }
 }

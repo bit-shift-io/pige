@@ -31,13 +31,13 @@ use pige_core::account::{Account, AccountId, MailBackend};
 use pige_core::auth::TokenSource;
 use pige_core::mail::{Address, AttachmentDisposition};
 use pige_core::providers::proton::{
-    DeliverySecurity, ProtonClient, ProtonEndpoints, ProtonMailbox, ProtonRecipientPolicy,
-    ProtonSubmission, UnlockedKeyStore, proton_core, proton_crypto,
+    DeliverySecurity, ProtonClient, ProtonDrafts, ProtonEndpoints, ProtonMailbox,
+    ProtonRecipientPolicy, ProtonSubmission, UnlockedKeyStore, proton_core, proton_crypto,
 };
 use pige_core::providers::{
-    ErrorKind, MailboxService, OperationContext, ProviderError, RemoteAttachmentId,
-    RemoteMessageId, SentCopyPolicy, SubmissionAttachment, SubmissionOutcome, SubmissionReceipt,
-    SubmissionRequest, SubmissionService,
+    DraftPayload, DraftService, ErrorKind, MailboxService, OperationContext, ProviderError,
+    RemoteAttachmentId, RemoteMessageId, SentCopyPolicy, SubmissionAttachment, SubmissionOutcome,
+    SubmissionReceipt, SubmissionRequest, SubmissionService,
 };
 use pige_core::send::{
     OutgoingMessage, SubmissionObserver, SubmissionState, flush_provider_outbox,
@@ -85,6 +85,9 @@ struct MockState {
     next_id: usize,
     draft_create_count: usize,
     send_count: usize,
+    /// The listing serves at most this many entities per page regardless of
+    /// the requested page size, to simulate a server that pages tightly.
+    draft_page_cap: Option<usize>,
     requests: Vec<RecordedRequest>,
     send_paths: Vec<String>,
 }
@@ -231,7 +234,7 @@ fn respond(state: &mut MockState, request: &Request) -> ResponseTemplate {
         } else {
             &state.drafts
         };
-        let messages: Vec<Value> = source
+        let mut messages: Vec<Value> = source
             .values()
             .map(|message| {
                 json!({
@@ -240,12 +243,28 @@ fn respond(state: &mut MockState, request: &Request) -> ResponseTemplate {
                     "ExternalID": message["ExternalID"],
                     "LabelIDs": message["LabelIDs"],
                     "Flags": message["Flags"],
+                    "Time": message["Time"],
                 })
             })
             .collect();
+        messages.sort_by(|a, b| a["ID"].as_str().cmp(&b["ID"].as_str()));
+        let total = messages.len();
+        // Honor the requested paging, capped to the simulated server's page.
+        let page = query("Page")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let page_size = query("PageSize")
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(total)
+            .max(1);
+        let page_size = state
+            .draft_page_cap
+            .map_or(page_size, |cap| cap.min(page_size));
+        let start = page.saturating_mul(page_size);
+        let messages: Vec<Value> = messages.into_iter().skip(start).take(page_size).collect();
         return ResponseTemplate::new(200).set_body_json(json!({
             "Code": 1000,
-            "Total": messages.len(),
+            "Total": total,
             "Messages": messages,
         }));
     }
@@ -260,6 +279,7 @@ fn respond(state: &mut MockState, request: &Request) -> ResponseTemplate {
         message["ID"] = json!(id);
         message["LabelIDs"] = json!(["8"]);
         message["Flags"] = json!(0);
+        message["Time"] = json!(1_700_000_000 + state.next_id as i64);
         if !message.get("ExternalID").is_some_and(Value::is_string) {
             message["ExternalID"] = json!(format!("<{id}@synthetic.example>"));
         }
@@ -270,6 +290,31 @@ fn respond(state: &mut MockState, request: &Request) -> ResponseTemplate {
             "Code": 1000,
             "Message": response,
         }));
+    }
+
+    // Permanent delete: remove every existing ID, from Drafts or Sent alike.
+    // A request naming only unknown IDs is refused.
+    if path == "/mail/v4/messages/delete" && method == "PUT" {
+        let body: Value =
+            serde_json::from_slice(&request.body).unwrap_or_else(|_| json!({"IDs": []}));
+        let ids: Vec<String> = body["IDs"]
+            .as_array()
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| id.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut removed = 0;
+        for id in &ids {
+            removed += usize::from(state.drafts.remove(id).is_some());
+            removed += usize::from(state.sent.remove(id).is_some());
+        }
+        return if removed > 0 {
+            ResponseTemplate::new(200).set_body_json(json!({"Code": 1000}))
+        } else {
+            ResponseTemplate::new(404).set_body_json(json!({"Code": 2501}))
+        };
     }
 
     if let Some(id) = path.strip_prefix("/mail/v4/messages/") {
@@ -286,6 +331,27 @@ fn respond(state: &mut MockState, request: &Request) -> ResponseTemplate {
                 state.sent.insert(id.to_string(), message);
             }
             return ResponseTemplate::new(200).set_body_json(json!({"Code": 1000}));
+        }
+        if method == "PUT" {
+            // Update a stored draft: the request's Message replaces the stored
+            // fields and the server refreshes its modification time.
+            let body: Value =
+                serde_json::from_slice(&request.body).unwrap_or_else(|_| json!({"Message": {}}));
+            let Some(message) = state.drafts.get_mut(id) else {
+                return ResponseTemplate::new(404).set_body_json(json!({"Code": 2501}));
+            };
+            if let Some(update) = body.get("Message") {
+                for (field, value) in update.as_object().into_iter().flatten() {
+                    message[field] = value.clone();
+                }
+            }
+            message["ID"] = json!(id);
+            message["Time"] = json!(1_700_001_000);
+            let stored = message.clone();
+            return ResponseTemplate::new(200).set_body_json(json!({
+                "Code": 1000,
+                "Message": stored,
+            }));
         }
         if method == "GET" {
             let message = state.drafts.get(id).or_else(|| state.sent.get(id)).cloned();
@@ -594,6 +660,7 @@ fn request(message: OutgoingMessage) -> SubmissionRequest {
         message,
         attachments: Vec::new(),
         prepared: None,
+        draft: None,
     }
 }
 
@@ -1099,6 +1166,7 @@ async fn draft_created_before_timeout_is_reconciled() {
             "MIMEType": "text/plain",
             "LabelIDs": ["8"],
             "Flags": 0,
+            "Time": 1_700_000_000,
             "ExternalID": stable_external_id(&operation),
         }),
     );
@@ -1250,6 +1318,51 @@ async fn sent_is_not_appended() {
     let after = mock.snapshot(|state| state.requests.len());
     assert_eq!(before, after, "the ServerManaged Sent copy never APPENDs");
     assert_eq!(mock.snapshot(|state| state.send_count), 1);
+}
+
+/// A draft pushed for two-way sync is removed when the same draft is sent
+/// natively: Proton still owns the Sent copy, but the obsolete Drafts entity
+/// the send supersedes must not be left for the next pull to re-import.
+#[tokio::test]
+async fn finalize_removes_the_pushed_draft_after_a_native_send() {
+    let (_me, draft_store, _sender_keys) = draft_keys();
+    let (_service_me, service_store, _service_keys) = draft_keys();
+    let mock = ProtonMock::start(MockState::default()).await;
+    let account = account();
+    let mut drafts = ProtonDrafts::new(mock.client(draft_store), &account);
+    let ctx = context();
+    let payload = draft_payload(
+        "Pushed draft",
+        "Body of the pushed draft.",
+        "<draft-1@example.com>",
+    );
+    let pushed = drafts
+        .create_draft(&payload, &ctx)
+        .await
+        .expect("push draft");
+    assert_eq!(pushed.remote_id, "draft-1");
+
+    let mut submission = ProtonSubmission::new(mock.client(service_store), account);
+    let mut req = request(message(vec!["bob@proton.example"], vec![], vec![]));
+    req.draft = Some(pushed);
+    let receipt = SubmissionReceipt {
+        operation: req.operation.clone(),
+        remote_message: None,
+        remote_thread: None,
+    };
+    submission
+        .finalize_sent(&req, &receipt, &ctx)
+        .await
+        .expect("finalize");
+
+    assert!(
+        !mock.snapshot(|state| state.drafts.contains_key("draft-1")),
+        "the pushed draft entity is deleted"
+    );
+    assert!(
+        drafts.list_drafts(&ctx).await.expect("list").is_empty(),
+        "a later listing must not re-import the sent draft"
+    );
 }
 
 #[tokio::test]
@@ -1487,4 +1600,356 @@ impl SubmissionObserver for CountingObserver {
     fn accepted(&mut self, _entry: &pige_core::send::OutboxEntry, _receipt: &SubmissionReceipt) {
         self.accepted += 1;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Draft persistence (P5 draft sync)
+// ---------------------------------------------------------------------------
+
+fn draft_keys() -> (GeneratedKey, KeyStore, AddressKeys) {
+    let me = generate_key(SENDER);
+    let store = key_store(vec![address_keys("address-1", SENDER, &[&me])]);
+    let address = address_keys("address-1", SENDER, &[&me]);
+    (me, store, address)
+}
+
+fn draft_payload(subject: &str, body: &str, message_id: &str) -> DraftPayload {
+    let outgoing = ics_message(
+        vec!["bob@proton.example"],
+        vec![],
+        vec!["blind@example.com"],
+        subject,
+        body,
+    );
+    let raw = pige_core::send::build_mime_for_draft(
+        &Address::new(Some("Me".to_string()), SENDER),
+        &outgoing,
+        &[],
+        Some(message_id),
+    )
+    .expect("draft MIME");
+    DraftPayload {
+        message: outgoing,
+        raw,
+    }
+}
+
+/// The Proton listing contract: the drafts listing reports every stored draft
+/// entity with its id, the ExternalID Message-ID (the dedup key later merge
+/// passes use), and the server `Time` — and a fetch decrypts the stored body
+/// through the existing path and hands back RFC 5322 bytes built around the
+/// draft's own Message-ID. A fetch of an absent draft is `None`.
+#[tokio::test]
+async fn draft_service_lists_and_fetches_encrypted_drafts() {
+    let (_me, keys, _sender_keys) = draft_keys();
+    let mock = ProtonMock::start(MockState::default()).await;
+    let account = account();
+    let mut drafts = ProtonDrafts::new(mock.client(keys), &account);
+    let ctx = context();
+
+    let one = draft_payload("First draft", "Body of the draft.", "<draft-1@example.com>");
+    let identity_one = drafts.create_draft(&one, &ctx).await.expect("create draft");
+    let two = draft_payload("Second draft", "Second body.", "<draft-2@example.com>");
+    let identity_two = drafts.create_draft(&two, &ctx).await.expect("create draft");
+
+    let listed = drafts.list_drafts(&ctx).await.expect("list drafts");
+    assert_eq!(listed.len(), 2);
+    for draft in &listed {
+        assert_eq!(
+            draft.identity.folder,
+            proton_core::model::enums::label_ids::DRAFTS
+        );
+    }
+    // The listing's server Time is the provider timestamp, exactly what the
+    // create responses reported for each entity.
+    let timestamps: std::collections::HashMap<&str, Option<i64>> = listed
+        .iter()
+        .map(|draft| {
+            (
+                draft.identity.remote_id.as_str(),
+                draft.identity.provider_updated_at,
+            )
+        })
+        .collect();
+    assert_eq!(
+        timestamps.get(identity_one.remote_id.as_str()),
+        Some(&Some(1_700_000_001))
+    );
+    assert_eq!(
+        timestamps.get(identity_two.remote_id.as_str()),
+        Some(&Some(1_700_000_002))
+    );
+    let mut message_ids: Vec<&str> = listed
+        .iter()
+        .filter_map(|draft| draft.message_id.as_deref())
+        .collect();
+    message_ids.sort();
+    assert_eq!(
+        message_ids,
+        vec!["<draft-1@example.com>", "<draft-2@example.com>"],
+        "the stored entity's ExternalID is the dedup key the merge uses"
+    );
+    let remote_ids: Vec<&str> = listed
+        .iter()
+        .map(|draft| draft.identity.remote_id.as_str())
+        .collect();
+    assert!(remote_ids.contains(&identity_one.remote_id.as_str()));
+    assert!(remote_ids.contains(&identity_two.remote_id.as_str()));
+
+    // Fetch decrypts the stored body and rebuilds RFC 5322 bytes around the
+    // draft's own Message-ID, so a later push replaces the same entity.
+    let fetched = drafts
+        .fetch_draft(&identity_one, &ctx)
+        .await
+        .expect("fetch draft")
+        .expect("the draft is still on the server");
+    let text = String::from_utf8(fetched).expect("utf-8 MIME");
+    assert!(text.contains("<draft-1@example.com>"), "{text}");
+    assert!(text.contains("Subject: First draft"), "{text}");
+    assert!(text.contains("bob@proton.example"), "{text}");
+    assert!(
+        text.contains("Body of the draft."),
+        "the fetched bytes carry the decrypted body: {text}"
+    );
+
+    // A draft that vanished between listing and fetch is `None`, not an error.
+    let missing = pige_core::providers::DraftIdentity {
+        remote_id: "draft-gone".to_string(),
+        folder: proton_core::model::enums::label_ids::DRAFTS.to_string(),
+        provider_updated_at: None,
+    };
+    assert!(
+        drafts
+            .fetch_draft(&missing, &ctx)
+            .await
+            .expect("fetch absent draft")
+            .is_none()
+    );
+}
+
+/// More drafts than the listing's page ceiling must not look like a complete
+/// listing: the pull treats a complete listing as the authority for what
+/// exists, so a truncated one would delete local rows whose server copies
+/// live on later pages. The adapter refuses instead.
+#[tokio::test]
+async fn a_truncated_draft_listing_refuses_instead_of_looking_complete() {
+    let (_me, keys, _sender_keys) = draft_keys();
+    let mut state = MockState::default();
+    state.draft_page_cap = Some(1);
+    for index in 0..200 {
+        let id = format!("draft-{index}");
+        state.drafts.insert(
+            id.clone(),
+            json!({
+                "ID": id,
+                "Subject": format!("Draft {index}"),
+                "ExternalID": format!("<draft-{index}@example.com>"),
+                "LabelIDs": ["8"],
+                "Flags": 0,
+                "Time": 1_700_000_000 + index as i64,
+            }),
+        );
+    }
+    let mock = ProtonMock::start(state).await;
+    let account = account();
+    let mut drafts = ProtonDrafts::new(mock.client(keys), &account);
+    let ctx = context();
+
+    let listed = drafts.list_drafts(&ctx).await;
+    assert!(
+        listed.is_err(),
+        "a listing that hit the page ceiling with entities remaining must not \
+         return a partial listing: {:?} drafts came back as complete",
+        listed.map(|drafts| drafts.len())
+    );
+}
+
+/// A dirty row whose server copy was deleted in webmail must not wedge: the
+/// 404 (`Code 2501`) on the entity update falls back to a create under the
+/// same ExternalID (the Message-ID), and the fresh identity is returned.
+#[tokio::test]
+async fn updating_a_server_deleted_draft_recreates_it() {
+    let (_me, keys, sender_keys) = draft_keys();
+    let mock = ProtonMock::start(MockState::default()).await;
+    let account = account();
+    let mut drafts = ProtonDrafts::new(mock.client(keys), &account);
+    let ctx = context();
+
+    let payload = draft_payload("Hello from P5", "Edited body.", "<gone@example.com>");
+    let identity = pige_core::providers::DraftIdentity {
+        remote_id: "draft-gone".to_string(),
+        folder: proton_core::model::enums::label_ids::DRAFTS.to_string(),
+        provider_updated_at: None,
+    };
+    let recreated = drafts
+        .update_draft(&identity, &payload, &ctx)
+        .await
+        .expect("update falls back to create");
+    assert_ne!(
+        recreated.remote_id, "draft-gone",
+        "the fallback must return the freshly created entity's id"
+    );
+    assert_eq!(
+        recreated.folder,
+        proton_core::model::enums::label_ids::DRAFTS
+    );
+    assert!(
+        recreated.provider_updated_at.is_some(),
+        "the created entity's Time feeds last-write-wins"
+    );
+
+    // The recreation stores the same ExternalID — the Message-ID the pull
+    // dedups on — and the body is still encrypted to self.
+    let create = mock.snapshot(|state| {
+        state
+            .requests
+            .iter()
+            .find(|request| request.method == "POST" && request.path == "/mail/v4/messages")
+            .map(|request| request.json())
+            .expect("create request")
+    });
+    let entity = &create["Message"];
+    assert_eq!(entity["ExternalID"], json!("<gone@example.com>"));
+    let stored_body = entity["Body"].as_str().expect("draft body").to_string();
+    assert!(
+        !stored_body.contains("Edited body."),
+        "the recreated draft body must never be cleartext"
+    );
+    let recovered = proton_core::crypto::decrypt_body_bounded(
+        &provider(),
+        &sender_keys,
+        &[],
+        &stored_body,
+        10 * 1024 * 1024,
+    )
+    .expect("decrypt recreated draft")
+    .0;
+    assert_eq!(String::from_utf8(recovered).unwrap(), "Edited body.");
+}
+
+/// The Proton [`DraftService`] contract: create and update store encrypted
+/// draft entities whose bodies decrypt back to the composed text, and delete
+/// is idempotent for an already-absent draft.
+#[tokio::test]
+async fn draft_service_creates_encrypted_and_recoverable_drafts() {
+    let (_me, keys, sender_keys) = draft_keys();
+    let mock = ProtonMock::start(MockState::default()).await;
+    let account = account();
+    let mut drafts = ProtonDrafts::new(mock.client(keys), &account);
+    let ctx = context();
+
+    let payload = draft_payload(
+        "Hello from P5",
+        "Body of the draft.",
+        "<draft-1@example.com>",
+    );
+    let identity = drafts
+        .create_draft(&payload, &ctx)
+        .await
+        .expect("create draft");
+    assert_eq!(identity.remote_id, "draft-1");
+    assert_eq!(
+        identity.folder,
+        proton_core::model::enums::label_ids::DRAFTS
+    );
+    // The server-reported modification time is the provider timestamp.
+    assert_eq!(identity.provider_updated_at, Some(1_700_000_001));
+
+    // The draft entity carries plaintext metadata and an encrypted body, and
+    // its ExternalID is the draft's stable Message-ID.
+    let create = mock
+        .snapshot(|state| {
+            state
+                .requests
+                .iter()
+                .find(|request| request.method == "POST" && request.path == "/mail/v4/messages")
+                .map(|request| (request.json(), request.path.clone()))
+                .expect("create request")
+        })
+        .0;
+    let entity = &create["Message"];
+    assert_eq!(entity["ExternalID"], json!("<draft-1@example.com>"));
+    assert_eq!(entity["Subject"], json!("Hello from P5"));
+    assert_eq!(entity["ToList"][0]["Address"], json!("bob@proton.example"));
+    assert_eq!(entity["BCCList"][0]["Address"], json!("blind@example.com"));
+    let stored_body = entity["Body"].as_str().expect("draft body").to_string();
+    assert!(
+        !stored_body.contains("Body of the draft."),
+        "the stored draft body must never be cleartext"
+    );
+    let recovered = proton_core::crypto::decrypt_body_bounded(
+        &provider(),
+        &sender_keys,
+        &[],
+        &stored_body,
+        10 * 1024 * 1024,
+    )
+    .expect("decrypt stored draft")
+    .0;
+    assert_eq!(String::from_utf8(recovered).unwrap(), "Body of the draft.");
+
+    // Update replaces the entity's encrypted content under the same id.
+    let edited = draft_payload("Hello from P5", "Edited body.", "<draft-1@example.com>");
+    let replaced = drafts
+        .update_draft(&identity, &edited, &ctx)
+        .await
+        .expect("update draft");
+    assert_eq!(replaced.remote_id, "draft-1");
+    assert_eq!(replaced.provider_updated_at, Some(1_700_001_000));
+    let update_path = mock.snapshot(|state| {
+        state
+            .requests
+            .iter()
+            .find(|request| request.method == "PUT" && request.path == "/mail/v4/messages/draft-1")
+            .map(|request| request.path.clone())
+            .expect("update request")
+    });
+    assert_eq!(update_path, "/mail/v4/messages/draft-1");
+    let stored_body = mock.snapshot(|state| {
+        state.drafts["draft-1"]["Body"]
+            .as_str()
+            .expect("body")
+            .to_string()
+    });
+    assert!(
+        !stored_body.contains("Edited body."),
+        "the updated draft body must never be cleartext"
+    );
+    let recovered = proton_core::crypto::decrypt_body_bounded(
+        &provider(),
+        &sender_keys,
+        &[],
+        &stored_body,
+        10 * 1024 * 1024,
+    )
+    .expect("decrypt updated draft")
+    .0;
+    assert_eq!(String::from_utf8(recovered).unwrap(), "Edited body.");
+
+    // Delete removes the entity; deleting the already-absent draft succeeds.
+    drafts
+        .delete_draft(&replaced, &ctx)
+        .await
+        .expect("delete draft");
+    assert!(
+        !mock.snapshot(|state| state.drafts.contains_key("draft-1")),
+        "the draft entity must be removed"
+    );
+    drafts
+        .delete_draft(&replaced, &ctx)
+        .await
+        .expect("deleting an absent draft succeeds");
+    assert_eq!(
+        mock.snapshot(|state| {
+            state
+                .requests
+                .iter()
+                .filter(|request| {
+                    request.method == "PUT" && request.path == "/mail/v4/messages/delete"
+                })
+                .count()
+        }),
+        2,
+        "both delete attempts must reach the API"
+    );
 }

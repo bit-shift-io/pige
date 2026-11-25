@@ -27,13 +27,15 @@ use pige_core::account::{Account, AccountId, MailBackend};
 use pige_core::auth::TokenSource;
 use pige_core::contacts::{HeaderRole, normalize_address};
 use pige_core::mail::{Address, AttachmentDisposition, parse_header_block};
-use pige_core::providers::google::{GmailSubmission, GoogleClient, GoogleEndpoints};
+use pige_core::providers::google::{GmailDrafts, GmailSubmission, GoogleClient, GoogleEndpoints};
 use pige_core::providers::{
-    ErrorKind, OperationContext, OperationId, ProviderError, ReconcileOutcome, SentCopyPolicy,
-    SubmissionAttachment, SubmissionOutcome, SubmissionRequest, SubmissionService,
+    DraftPayload, DraftService, ErrorKind, OperationContext, OperationId, ProviderError,
+    ReconcileOutcome, SentCopyPolicy, SubmissionAttachment, SubmissionOutcome, SubmissionReceipt,
+    SubmissionRequest, SubmissionService,
 };
 use pige_core::send::{
-    SubmissionState, flush_provider_outbox, outbox_entry, queue_submission, raw_message_id,
+    SubmissionState, build_mime_for_draft, flush_provider_outbox, outbox_entry, queue_submission,
+    raw_message_id,
 };
 
 // ---------------------------------------------------------------------------
@@ -62,6 +64,9 @@ struct MockState {
     send_as: Vec<Value>,
     /// Messages that exist in Sent. Search sees exactly these.
     sent: Vec<Value>,
+    /// Draft resources created through the drafts endpoints.
+    drafts: Vec<Value>,
+    next_draft: usize,
     /// When true, `messages.send` is accepted but the response is delayed past
     /// the caller's deadline.
     stall_send: bool,
@@ -287,6 +292,119 @@ fn respond(state: &mut MockState, request: &RecordedRequest) -> (u16, String, bo
             Some(message) => (200, message.to_string(), false),
             None => (404, error_body(404, "message not found"), false),
         },
+        ("POST", ["drafts"]) => {
+            let body: Value = serde_json::from_str(&request.body).unwrap_or_else(|_| json!({}));
+            let raw = body["message"]["raw"]
+                .as_str()
+                .map(|encoded| {
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(encoded)
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            let message_id =
+                raw_message_id(&raw).unwrap_or_else(|| "<missing@example.com>".to_string());
+            state.next_draft += 1;
+            // Gmail names the draft resource and echoes the stored message;
+            // `internalDate` is an epoch-millisecond string, and `drafts.get`
+            // returns the stored bytes under `message.raw`.
+            let draft = json!({
+                "id": format!("gmail-draft-{}", state.next_draft),
+                "message": {
+                    "id": format!("gmail-draft-msg-{}", state.next_draft),
+                    "threadId": "",
+                    "labelIds": ["DRAFTS"],
+                    "internalDate": "1700000000000",
+                    "raw": body["message"]["raw"],
+                    "payload": {
+                        "headers": [
+                            { "name": "Message-ID", "value": message_id },
+                        ],
+                    },
+                },
+            });
+            state.drafts.push(draft.clone());
+            (200, draft.to_string(), false)
+        }
+        ("GET", ["drafts"]) => {
+            // The list response names resources only: id plus the stored
+            // message's id, never the raw bytes or headers.
+            let drafts: Vec<Value> = state
+                .drafts
+                .iter()
+                .map(|draft| {
+                    json!({
+                        "id": draft["id"],
+                        "message": { "id": draft["message"]["id"] },
+                    })
+                })
+                .collect();
+            (
+                200,
+                json!({ "drafts": drafts, "resultSizeEstimate": drafts.len() }).to_string(),
+                false,
+            )
+        }
+        ("GET", ["drafts", id]) => match state
+            .drafts
+            .iter()
+            .find(|draft| draft["id"].as_str() == Some(id))
+        {
+            Some(draft) => {
+                // The metadata format carries headers and `internalDate` but
+                // no `raw`, exactly like the real API.
+                if request.query_value("format") == Some("metadata") {
+                    let mut metadata = draft.clone();
+                    metadata["message"]
+                        .as_object_mut()
+                        .map(|message| message.remove("raw"));
+                    (200, metadata.to_string(), false)
+                } else {
+                    (200, draft.clone().to_string(), false)
+                }
+            }
+            None => (404, error_body(404, "draft not found"), false),
+        },
+        ("PUT", ["drafts", id]) => {
+            let body: Value = serde_json::from_str(&request.body).unwrap_or_else(|_| json!({}));
+            let raw = body["message"]["raw"]
+                .as_str()
+                .map(|encoded| {
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .decode(encoded)
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            match state
+                .drafts
+                .iter_mut()
+                .find(|draft| draft["id"].as_str() == Some(id))
+            {
+                Some(draft) => {
+                    draft["message"]["payload"]["headers"] = json!([
+                        { "name": "Message-ID", "value": raw_message_id(&raw).unwrap_or_default() },
+                    ]);
+                    draft["message"]["raw"] = body["message"]["raw"].clone();
+                    // The real API re-stamps the stored message on update, so
+                    // the update response's `internalDate` moves — the LWW
+                    // timestamp must move with it.
+                    draft["message"]["internalDate"] = json!("1700000001000");
+                    (200, draft.clone().to_string(), false)
+                }
+                None => (404, error_body(404, "draft not found"), false),
+            }
+        }
+        ("DELETE", ["drafts", id]) => {
+            let before = state.drafts.len();
+            state
+                .drafts
+                .retain(|draft| draft["id"].as_str() != Some(id));
+            if state.drafts.len() == before {
+                (404, error_body(404, "draft not found"), false)
+            } else {
+                (204, String::new(), false)
+            }
+        }
         _ => (404, error_body(404, "unknown route"), false),
     }
 }
@@ -406,6 +524,7 @@ fn request() -> SubmissionRequest {
         message: message(),
         attachments: Vec::new(),
         prepared: None,
+        draft: None,
     }
 }
 
@@ -514,6 +633,51 @@ async fn gmail_never_calls_smtp_or_append() {
         mock.requests().len(),
         before,
         "finalize_sent must be a no-op for Gmail; never APPEND a second copy"
+    );
+}
+
+/// A draft pushed for two-way sync is removed when the same draft is sent
+/// natively: Gmail still owns the Sent copy, but it does not own the obsolete
+/// Drafts resource the send supersedes.
+#[tokio::test]
+async fn finalize_removes_the_pushed_draft_after_a_native_send() {
+    let mock = MockServer::start(MockState::new("ada@example.com")).await;
+    let ctx = context(Duration::from_secs(5));
+    let mut drafts = GmailDrafts::new(mock.client(), "me");
+    let raw = build_mime_for_draft(&sender(), &message(), &[], Some("<draft-1@example.com>"))
+        .expect("draft MIME");
+    let pushed = drafts
+        .create_draft(&draft_payload(raw), &ctx)
+        .await
+        .expect("push draft");
+    assert_eq!(pushed.remote_id, "gmail-draft-1");
+
+    let mut service = submission(&mock);
+    let request = SubmissionRequest {
+        draft: Some(pushed),
+        ..request()
+    };
+    let receipt = SubmissionReceipt {
+        operation: request.operation.clone(),
+        remote_message: None,
+        remote_thread: None,
+    };
+    service
+        .finalize_sent(&request, &receipt, &ctx)
+        .await
+        .expect("finalize");
+
+    assert!(
+        mock.requests()
+            .iter()
+            .any(|request| request.method == "DELETE"
+                && request.path.ends_with("/drafts/gmail-draft-1")),
+        "the pushed draft resource is deleted: {:?}",
+        mock.requests()
+    );
+    assert!(
+        drafts.list_drafts(&ctx).await.expect("list").is_empty(),
+        "a later listing must not re-import the sent draft"
     );
 }
 
@@ -890,4 +1054,233 @@ async fn successful_send_trains_once() {
             "a completed submission must not train {recipient} again"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Draft persistence (G5 draft sync)
+// ---------------------------------------------------------------------------
+
+fn sender() -> Address {
+    Address::new(Some("Ada Lovelace".to_string()), "ada@example.com")
+}
+
+fn draft_payload(raw: Vec<u8>) -> DraftPayload {
+    DraftPayload {
+        message: message(),
+        raw,
+    }
+}
+
+/// The Gmail listing contract: the drafts list reports every stored draft with
+/// its resource id, the stored message's Message-ID (the dedup key later merge
+/// passes use), and the `internalDate` provider timestamp — and a fetch
+/// returns the exact stored bytes. A fetch of an absent draft is `None`.
+#[tokio::test]
+async fn draft_service_lists_and_fetches_stored_drafts() {
+    let mock = MockServer::start(MockState::new("ada@example.com")).await;
+    let mut drafts = GmailDrafts::new(mock.client(), "me");
+    let ctx = context(Duration::from_secs(5));
+
+    let first = build_mime_for_draft(&sender(), &message(), &[], Some("<draft-1@example.com>"))
+        .expect("draft MIME");
+    let one = drafts
+        .create_draft(&draft_payload(first.clone()), &ctx)
+        .await
+        .expect("create draft");
+    let second = build_mime_for_draft(&sender(), &message(), &[], Some("<draft-2@example.com>"))
+        .expect("draft MIME");
+    let two = drafts
+        .create_draft(&draft_payload(second), &ctx)
+        .await
+        .expect("create draft");
+
+    let listed = drafts.list_drafts(&ctx).await.expect("list drafts");
+    assert_eq!(listed.len(), 2);
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|draft| draft.identity.remote_id.as_str())
+        .collect();
+    assert!(ids.contains(&one.remote_id.as_str()));
+    assert!(ids.contains(&two.remote_id.as_str()));
+    for draft in &listed {
+        assert_eq!(draft.identity.folder, "DRAFTS");
+        // The API's `internalDate` (epoch milliseconds) is the provider
+        // timestamp, stored as Unix seconds like every other identity.
+        assert_eq!(draft.identity.provider_updated_at, Some(1_700_000_000));
+    }
+    let mut message_ids: Vec<&str> = listed
+        .iter()
+        .filter_map(|draft| draft.message_id.as_deref())
+        .collect();
+    message_ids.sort();
+    assert_eq!(
+        message_ids,
+        vec!["<draft-1@example.com>", "<draft-2@example.com>"],
+        "the stored message's Message-ID is the dedup key the merge uses"
+    );
+    // The listing reads only the Message-ID and `internalDate`: every per-draft
+    // get must ask for the metadata format, never download the stored bytes —
+    // a quiet account would otherwise fetch every draft body on every pass.
+    let requests = mock.requests();
+    let listing_gets: Vec<&RecordedRequest> = requests
+        .iter()
+        .filter(|request| {
+            request.method == "GET" && request.path.ends_with("/drafts/gmail-draft-1")
+                || request.method == "GET" && request.path.ends_with("/drafts/gmail-draft-2")
+        })
+        .collect();
+    assert!(
+        !listing_gets.is_empty(),
+        "the listing fetches each listed draft"
+    );
+    for get in &listing_gets {
+        assert_eq!(
+            get.query_value("format"),
+            Some("metadata"),
+            "listing gets must not download draft bodies: {}",
+            get.path
+        );
+    }
+
+    // Fetch returns the exact stored bytes.
+    let fetched = drafts
+        .fetch_draft(&one, &ctx)
+        .await
+        .expect("fetch draft")
+        .expect("the draft is still on the server");
+    assert_eq!(fetched, first);
+
+    // A draft that vanished between listing and fetch is `None`, not an error.
+    let missing = pige_core::providers::DraftIdentity {
+        remote_id: "gmail-draft-gone".to_string(),
+        folder: "DRAFTS".to_string(),
+        provider_updated_at: None,
+    };
+    assert!(
+        drafts
+            .fetch_draft(&missing, &ctx)
+            .await
+            .expect("fetch")
+            .is_none()
+    );
+}
+
+/// The Gmail [`DraftService`] contract: create stores the exact draft MIME
+/// under a fresh draft id, update replaces it under the same id, delete removes
+/// it, and deleting an already-absent draft is a success.
+#[tokio::test]
+async fn draft_service_creates_updates_and_deletes() {
+    let mock = MockServer::start(MockState::new("ada@example.com")).await;
+    let mut drafts = GmailDrafts::new(mock.client(), "me");
+    let ctx = context(Duration::from_secs(5));
+
+    let raw = build_mime_for_draft(&sender(), &message(), &[], Some("<draft-1@example.com>"))
+        .expect("draft MIME");
+    let identity = drafts
+        .create_draft(&draft_payload(raw.clone()), &ctx)
+        .await
+        .expect("create draft");
+    assert_eq!(identity.remote_id, "gmail-draft-1");
+    assert_eq!(identity.folder, "DRAFTS");
+    // The API's `internalDate` (epoch milliseconds) is the provider timestamp.
+    assert_eq!(identity.provider_updated_at, Some(1_700_000_000));
+
+    // The draft endpoint receives the exact payload bytes: Bcc header included,
+    // because Gmail derives every recipient from the RFC headers.
+    let create = mock
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST" && request.path.ends_with("/drafts"))
+        .expect("create request");
+    assert!(create.path.ends_with("/users/me/drafts"));
+    let body: Value = serde_json::from_str(&create.body).expect("create body");
+    let stored = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body["message"]["raw"].as_str().expect("raw field"))
+        .expect("base64url raw");
+    assert_eq!(stored, raw, "the API payload carries the exact draft bytes");
+    let text = String::from_utf8(stored).expect("utf-8 MIME");
+    assert!(text.contains("Bcc:"), "the draft must keep the Bcc header");
+    assert!(text.contains("<draft-1@example.com>"));
+
+    // Update replaces the stored copy under the same draft id.
+    let edited = build_mime_for_draft(&sender(), &message(), &[], Some("<draft-1@example.com>"))
+        .expect("edited MIME");
+    let replaced = drafts
+        .update_draft(&identity, &draft_payload(edited.clone()), &ctx)
+        .await
+        .expect("update draft");
+    assert_eq!(replaced.remote_id, "gmail-draft-1");
+    // The update response's `internalDate` is the new provider timestamp; the
+    // identity must carry it so last-write-wins sees the newer edit.
+    assert_eq!(replaced.provider_updated_at, Some(1_700_000_001));
+    let update = mock
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "PUT" && request.path.ends_with("/drafts/gmail-draft-1"))
+        .expect("update request");
+    let body: Value = serde_json::from_str(&update.body).expect("update body");
+    let stored = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body["message"]["raw"].as_str().expect("raw field"))
+        .expect("base64url raw");
+    assert_eq!(stored, edited, "the update stores the edited bytes");
+
+    // Delete removes the draft; deleting the already-absent draft is success.
+    drafts
+        .delete_draft(&replaced, &ctx)
+        .await
+        .expect("delete draft");
+    assert!(
+        mock.requests()
+            .iter()
+            .any(|request| request.method == "DELETE"
+                && request.path.ends_with("/drafts/gmail-draft-1")),
+        "delete must target the stored draft id"
+    );
+    drafts
+        .delete_draft(&replaced, &ctx)
+        .await
+        .expect("deleting an absent draft succeeds");
+}
+
+/// A dirty row whose server copy was deleted in webmail must not wedge: the
+/// 404 on `drafts.update` falls back to `drafts.create` under the same
+/// Message-ID, and the fresh identity is returned so the row re-syncs.
+#[tokio::test]
+async fn updating_a_server_deleted_draft_recreates_it() {
+    let mock = MockServer::start(MockState::new("ada@example.com")).await;
+    let mut drafts = GmailDrafts::new(mock.client(), "me");
+    let ctx = context(Duration::from_secs(5));
+
+    let raw = build_mime_for_draft(&sender(), &message(), &[], Some("<gone@example.com>"))
+        .expect("draft MIME");
+    let identity = pige_core::providers::DraftIdentity {
+        remote_id: "gmail-draft-gone".to_string(),
+        folder: "DRAFTS".to_string(),
+        provider_updated_at: None,
+    };
+    let recreated = drafts
+        .update_draft(&identity, &draft_payload(raw.clone()), &ctx)
+        .await
+        .expect("update falls back to create");
+    assert_ne!(
+        recreated.remote_id, "gmail-draft-gone",
+        "the fallback must return the freshly created draft's identity"
+    );
+    assert_eq!(recreated.folder, "DRAFTS");
+
+    // The recreation stores the same Message-ID — the pull's dedup key — so
+    // the recreated copy still replaces (not duplicates) the old one.
+    let create = mock
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "POST" && request.path.ends_with("/users/me/drafts"))
+        .expect("the fallback is a drafts.create");
+    let body: Value = serde_json::from_str(&create.body).expect("create body");
+    let stored = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(body["message"]["raw"].as_str().expect("raw field"))
+        .expect("base64url raw");
+    assert_eq!(
+        raw_message_id(&stored).as_deref(),
+        Some("<gone@example.com>")
+    );
 }

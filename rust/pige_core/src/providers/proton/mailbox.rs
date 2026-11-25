@@ -393,7 +393,7 @@ fn candidate_addresses<'a>(keys: &'a KeyStore, address_id: &str) -> Vec<&'a Addr
     candidates
 }
 
-fn decrypt_body(
+pub(crate) fn decrypt_body(
     client: &ProtonClient,
     message: &Message,
     verify: &[String],

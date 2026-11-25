@@ -20,7 +20,7 @@ pub mod types;
 pub use error::{ErrorKind, ProviderError};
 pub use registry::ProviderRegistry;
 pub use traits::{
-    AddressBookService, MailboxService, MutationService, ProviderFactory, ProviderSession,
-    SubmissionService, SyncService,
+    AddressBookService, DraftService, MailboxService, MutationService, ProviderFactory,
+    ProviderSession, SubmissionService, SyncService,
 };
 pub use types::*;

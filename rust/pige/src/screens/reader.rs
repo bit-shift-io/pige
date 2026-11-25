@@ -580,18 +580,33 @@ fn header<'a>(detail: &'a ConversationDetail) -> Element<'a, Message> {
 }
 
 /// One attachment chip per MIME part. Tapping asks the core to download (if
-/// needed), cache, and open the file through the platform opener.
+/// needed), cache, and open the file through the platform opener; the chip's
+/// "Save…" action opens a native save dialog instead. A trailing "Save all"
+/// writes every attachment into one user-chosen folder.
 fn attachment_chips<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     let palette = theme::active();
+    let mut section = column![].spacing(palette.space.xs).width(Fill);
     let mut chips = column![].spacing(palette.space.xs).width(Fill);
     for attachment in &message.attachments {
         chips = chips.push(components::attachment_chip(
             &attachment.filename,
             attachment.size,
             Message::OpenAttachment(message.id.clone(), attachment.part_id.clone()),
+            Message::SaveAttachmentAs {
+                message: message.id.clone(),
+                part: attachment.part_id.clone(),
+                filename: attachment.filename.clone(),
+                content_type: attachment.content_type.clone(),
+            },
         ));
     }
-    container(chips)
+    section = section.push(chips);
+    section = section.push(components::button(
+        "Save all",
+        ButtonVariant::Text,
+        Message::SaveAllAttachments,
+    ));
+    container(section)
         .width(Fill)
         .padding([palette.space.xs, palette.space.lg])
         .into()
@@ -826,6 +841,28 @@ mod tests {
         for width in [600.0, 150.0] {
             let _ = reader_pane(&app, width);
             let _ = reader_menu(&app, width);
+        }
+    }
+
+    #[test]
+    fn attachment_section_builds_with_the_save_actions() {
+        let part = |part_id: &str, filename: &str| pige_core::mail::AttachmentPart {
+            part_id: part_id.into(),
+            filename: filename.into(),
+            content_type: "application/pdf".into(),
+            size: 3,
+            content_id: None,
+            disposition: pige_core::mail::AttachmentDisposition::Attachment,
+        };
+        let mut app = menu_app(true, "inbox", "bob@example.com");
+        let detail = app.snapshot.selected_conversation.as_mut().unwrap();
+        detail.messages[0].has_attachments = true;
+        detail.messages[0].attachments = vec![part("1", "a.pdf"), part("2", "b.pdf")];
+
+        // A comfortable and a cramped pane must both build the chips and the
+        // Save all control.
+        for width in [600.0, 150.0] {
+            let _ = reader_pane(&app, width);
         }
     }
 

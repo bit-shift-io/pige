@@ -39,7 +39,7 @@ use crate::transport::{
 };
 
 use super::OutgoingMessage;
-use super::compose::build_mime;
+use super::compose::{build_mime, build_mime_for_draft, raw_message_id};
 use super::submission::SubmissionState;
 
 /// Compatibility name for the durable submission lifecycle. New code should
@@ -68,6 +68,70 @@ impl std::fmt::Display for OutboxId {
     }
 }
 
+/// How far one draft row has drifted from its provider copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftSyncState {
+    /// Saved locally; the provider has no copy yet (or none is tracked).
+    PendingPush,
+    /// The provider copy matches this row.
+    Synced,
+    /// Edited since the last push; the provider copy is stale.
+    Dirty,
+}
+
+impl DraftSyncState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PendingPush => "pending_push",
+            Self::Synced => "synced",
+            Self::Dirty => "dirty",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "pending_push" => Some(Self::PendingPush),
+            "synced" => Some(Self::Synced),
+            "dirty" => Some(Self::Dirty),
+            _ => None,
+        }
+    }
+}
+
+/// Provider draft identity for one outbox row: where the draft lives on the
+/// provider and whether the local row still owes it a create or replace.
+///
+/// Non-draft rows and rows written before draft sync decode with no state at
+/// all, so a submission's lifecycle never grows draft meaning by accident.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DraftSync {
+    pub state: Option<DraftSyncState>,
+    pub remote_id: Option<String>,
+    pub remote_folder: Option<String>,
+    /// Provider-reported modification time, for last-write-wins conflicts.
+    pub provider_updated_at: Option<i64>,
+}
+
+impl DraftSync {
+    /// A freshly saved draft: pushed at the next opportunity.
+    pub fn pending() -> Self {
+        Self {
+            state: Some(DraftSyncState::PendingPush),
+            ..Self::default()
+        }
+    }
+
+    /// Whether the row still owes the provider a create or replace.
+    pub fn needs_push(&self) -> bool {
+        self.state != Some(DraftSyncState::Synced)
+    }
+
+    /// The stored provider identity, once the draft has been pushed.
+    pub fn identity(&self) -> Option<(&str, &str)> {
+        Some((self.remote_id.as_deref()?, self.remote_folder.as_deref()?))
+    }
+}
+
 /// One outbox row, including the compose fields and the exact raw bytes once
 /// they have been generated. Provider-neutral submission metadata is kept in
 /// separate fields so a receipt, a prepared artifact, and retry diagnostics can
@@ -87,6 +151,8 @@ pub struct OutboxEntry {
     pub retry_after: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Provider draft identity; empty for rows that are not drafts.
+    pub draft: DraftSync,
 }
 
 /// Result of one flush. Per-message failures are reported here rather than
@@ -110,7 +176,8 @@ const COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, body
      in_reply_to, references_json, raw, state, error, created_at, updated_at, \
      operation_id, backend, prepared_version, prepared_backend, prepared_raw, \
      prepared_reference, receipt_operation, receipt_remote_message, \
-     receipt_remote_thread, retry_count, retry_after";
+     receipt_remote_thread, retry_count, retry_after, \
+     draft_remote_id, draft_remote_folder, draft_sync_state, draft_provider_updated_at";
 
 /// Optional learning payload committed with the once-only acceptance
 /// transition. Keeping it in the same transaction is what guarantees a replay
@@ -119,6 +186,67 @@ struct AcceptanceLearning<'a> {
     ctx: &'a OperationContext,
     fingerprint: Option<&'a str>,
     observations: &'a [Observation],
+}
+
+/// Extract the attachment parts a draft's MIME carries, as structured
+/// outgoing parts. An imported draft's files ride inside the raw MIME, so
+/// sending the draft (or pushing an edit of it) keeps them.
+///
+/// The same caps submissions enforce apply here: a draft whose attachments
+/// exceed them would fail server-side. Degrade to a visible row warning
+/// rather than rejecting the whole draft or losing files silently.
+fn attachments_from_raw(raw: &[u8]) -> (Vec<SubmissionAttachment>, Option<String>) {
+    let attachments: Vec<SubmissionAttachment> = crate::mail::extract_attachments(raw)
+        .into_iter()
+        .filter_map(|part| {
+            let bytes = crate::mail::attachment_bytes(raw, &part.part_id)?;
+            Some(SubmissionAttachment {
+                id: part.part_id,
+                filename: part.filename,
+                content_type: part.content_type,
+                bytes,
+                content_id: part.content_id,
+                disposition: part.disposition,
+            })
+        })
+        .collect();
+    match super::submission::validate_attachments(&attachments) {
+        Ok(()) => (attachments, None),
+        Err(error) => (
+            Vec::new(),
+            Some(format!(
+                "the draft's attachments could not be kept: {error}"
+            )),
+        ),
+    }
+}
+
+/// Store a row's structured parts in order. Parts keep the caller's stable
+/// ids and are deleted with the row by the foreign-key cascade.
+fn insert_parts(
+    conn: &rusqlite::Connection,
+    id: &OutboxId,
+    attachments: &[SubmissionAttachment],
+) -> Result<(), StoreError> {
+    for (position, attachment) in attachments.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO outbox_parts (
+                 outbox_id, part_id, position, filename, content_type,
+                 content_id, disposition, bytes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id.0,
+                &attachment.id,
+                position as i64,
+                &attachment.filename,
+                &attachment.content_type,
+                attachment.content_id.as_deref(),
+                attachment.disposition.as_str(),
+                &attachment.bytes,
+            ],
+        )?;
+    }
+    Ok(())
 }
 
 fn now_unix() -> i64 {
@@ -169,6 +297,9 @@ impl Store {
             .find(|account| account.id == message.account_id)
             .map(|account| account.provider_id());
         let now = now_unix();
+        // Only drafts carry provider push posture; every other lifecycle state
+        // is a submission, not a draft, and must never be pushed as one.
+        let draft_sync_state = (state == OutboxState::Draft).then_some(DraftSyncState::PendingPush);
 
         let conn = self.connection();
         let tx = conn.unchecked_transaction()?;
@@ -176,9 +307,9 @@ impl Store {
             "INSERT INTO outbox (
                  id, account_id, to_json, cc_json, bcc_json, subject, body,
                  in_reply_to, references_json, raw, state, error, created_at,
-                 updated_at, operation_id, backend
+                 updated_at, operation_id, backend, draft_sync_state
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, NULL, ?11,
-                       ?11, ?12, ?13)",
+                       ?11, ?12, ?13, ?14)",
             params![
                 id.0,
                 message.account_id.0,
@@ -193,26 +324,10 @@ impl Store {
                 now,
                 operation.0,
                 backend.as_ref().map(|backend| backend.0.clone()),
+                draft_sync_state.map(|sync| sync.as_str()),
             ],
         )?;
-        for (position, attachment) in attachments.iter().enumerate() {
-            tx.execute(
-                "INSERT INTO outbox_parts (
-                     outbox_id, part_id, position, filename, content_type,
-                     content_id, disposition, bytes
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    id.0,
-                    &attachment.id,
-                    position as i64,
-                    &attachment.filename,
-                    &attachment.content_type,
-                    attachment.content_id.as_deref(),
-                    attachment.disposition.as_str(),
-                    &attachment.bytes,
-                ],
-            )?;
-        }
+        insert_parts(&tx, &id, attachments)?;
         tx.commit()?;
         Ok(id)
     }
@@ -297,6 +412,16 @@ impl Store {
         self.connection().execute(
             "UPDATE outbox SET raw = ?1, updated_at = ?2 WHERE id = ?3",
             params![raw, now_unix(), id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Drop a row's stored bytes. Used when a draft edit can no longer be
+    /// rendered: stale bytes must never be pushed or sent as if current.
+    pub(crate) fn clear_outbox_raw(&self, id: &OutboxId) -> Result<(), StoreError> {
+        self.connection().execute(
+            "UPDATE outbox SET raw = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now_unix(), id.0],
         )?;
         Ok(())
     }
@@ -543,6 +668,211 @@ impl Store {
         Ok(())
     }
 
+    /// Record a successful provider push for a draft row. The compare-and-swap
+    /// on `state = 'draft'` means a row that started sending mid-push can never
+    /// be marked as having a live provider draft copy.
+    pub fn set_outbox_draft_synced(
+        &self,
+        id: &OutboxId,
+        remote_id: &str,
+        folder: &str,
+        provider_updated_at: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let changed = self.connection().execute(
+            "UPDATE outbox
+             SET draft_sync_state = 'synced', draft_remote_id = ?2,
+                 draft_remote_folder = ?3, draft_provider_updated_at = ?4,
+                 error = NULL, updated_at = ?5
+             WHERE id = ?1 AND state = 'draft'",
+            params![id.0, remote_id, folder, provider_updated_at, now_unix()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Transition a draft row to `Queued` for delivery, keeping its provider
+    /// draft identity so the finalize pass can remove the server copy after a
+    /// successful send. Returns false when the row is not a draft.
+    pub(crate) fn queue_outbox_draft(&self, id: &OutboxId) -> Result<bool, StoreError> {
+        let changed = self.connection().execute(
+            "UPDATE outbox SET state = 'queued', error = NULL, updated_at = ?1
+             WHERE id = ?2 AND state = 'draft'",
+            params![now_unix(), id.0],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Remember a discarded draft's provider identity.
+    ///
+    /// The local row is deleted immediately, but the server copy lives until a
+    /// delete reaches the provider. Without this record the pull would see the
+    /// still-existing copy with no local row and re-import the draft the user
+    /// discarded. The tombstone also acts as the durable delete queue: the
+    /// sync pass drains it by deleting the server copy, and only then removes
+    /// it. Re-discarding the same identity refreshes the timestamp.
+    pub(crate) fn insert_draft_tombstone(
+        &self,
+        account_id: &AccountId,
+        remote_id: &str,
+        folder: &str,
+    ) -> Result<(), StoreError> {
+        self.connection().execute(
+            "INSERT INTO draft_tombstones (account_id, remote_id, folder, deleted_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(account_id, remote_id, folder)
+             DO UPDATE SET deleted_at = excluded.deleted_at",
+            params![account_id.0, remote_id, folder, now_unix()],
+        )?;
+        Ok(())
+    }
+
+    /// The discarded provider draft identities for one account, oldest first.
+    pub(crate) fn draft_tombstones(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.connection();
+        let mut stmt = conn.prepare(
+            "SELECT remote_id, folder FROM draft_tombstones
+             WHERE account_id = ?1 ORDER BY deleted_at",
+        )?;
+        let rows = stmt.query_map([&account_id.0], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut tombstones = Vec::new();
+        for row in rows {
+            tombstones.push(row?);
+        }
+        Ok(tombstones)
+    }
+
+    /// Drop a tombstone whose server copy is confirmed gone.
+    pub(crate) fn remove_draft_tombstone(
+        &self,
+        account_id: &AccountId,
+        remote_id: &str,
+        folder: &str,
+    ) -> Result<(), StoreError> {
+        self.connection().execute(
+            "DELETE FROM draft_tombstones
+             WHERE account_id = ?1 AND remote_id = ?2 AND folder = ?3",
+            params![account_id.0, remote_id, folder],
+        )?;
+        Ok(())
+    }
+
+    /// Import a server-side draft as a synced outbox row.
+    ///
+    /// The row is born `synced`: its content came from the provider, so it
+    /// never owes a push and the next push pass cannot echo it back. The
+    /// identity is stored like any pushed draft's, which is what later merges
+    /// dedup on. Attachment parts in the draft's MIME are extracted into
+    /// structured parts so sending from pige delivers them; attachments that
+    /// cannot be kept are surfaced as a row warning rather than lost
+    /// silently.
+    pub(crate) fn import_server_draft(
+        &self,
+        message: &OutgoingMessage,
+        raw: &[u8],
+        identity: &crate::providers::DraftIdentity,
+    ) -> Result<OutboxId, StoreError> {
+        let id = OutboxId::new();
+        let operation = OperationId::new(uuid::Uuid::new_v4().to_string());
+        let backend = self
+            .accounts()?
+            .into_iter()
+            .find(|account| account.id == message.account_id)
+            .map(|account| account.provider_id());
+        let now = now_unix();
+        let (attachments, warning) = attachments_from_raw(raw);
+        let conn = self.connection();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO outbox (
+                 id, account_id, to_json, cc_json, bcc_json, subject, body,
+                 in_reply_to, references_json, raw, state, error, created_at,
+                 updated_at, operation_id, backend,
+                 draft_sync_state, draft_remote_id, draft_remote_folder,
+                 draft_provider_updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'draft', ?11,
+                       ?12, ?12, ?13, ?14, 'synced', ?15, ?16, ?17)",
+            params![
+                id.0,
+                message.account_id.0,
+                encode_json(&message.to)?,
+                encode_json(&message.cc)?,
+                encode_json(&message.bcc)?,
+                message.subject,
+                message.body,
+                message.in_reply_to,
+                encode_json(&message.references)?,
+                raw,
+                warning,
+                now,
+                operation.0,
+                backend.as_ref().map(|backend| backend.0.clone()),
+                identity.remote_id,
+                identity.folder,
+                identity.provider_updated_at,
+            ],
+        )?;
+        insert_parts(&tx, &id, &attachments)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Replace a synced draft row's content with a newer provider copy.
+    ///
+    /// The compare-and-swap on `draft_sync_state = 'synced'` is the echo-loop
+    /// guard's second half: a row the user edited while the pull was fetching
+    /// has become `dirty`, and this write must not clobber it. A row that
+    /// still matches is written as `synced` again — never dirty — so the
+    /// pulled copy is not pushed straight back.
+    pub(crate) fn apply_pulled_draft(
+        &self,
+        id: &OutboxId,
+        message: &OutgoingMessage,
+        raw: &[u8],
+        identity: &crate::providers::DraftIdentity,
+    ) -> Result<bool, StoreError> {
+        // The pulled bytes are the authority: their attachment parts replace
+        // whatever the row held, so a webmail edit that adds or removes files
+        // is reflected here too.
+        let (attachments, warning) = attachments_from_raw(raw);
+        let conn = self.connection();
+        let tx = conn.unchecked_transaction()?;
+        let changed = tx.execute(
+            "UPDATE outbox SET
+                 to_json = ?2, cc_json = ?3, bcc_json = ?4, subject = ?5, body = ?6,
+                 in_reply_to = ?7, references_json = ?8, raw = ?9,
+                 draft_remote_id = ?10, draft_remote_folder = ?11,
+                 draft_provider_updated_at = ?12, draft_sync_state = 'synced',
+                 error = ?13, updated_at = ?14
+             WHERE id = ?1 AND state = 'draft' AND draft_sync_state = 'synced'",
+            params![
+                id.0,
+                encode_json(&message.to)?,
+                encode_json(&message.cc)?,
+                encode_json(&message.bcc)?,
+                message.subject,
+                message.body,
+                message.in_reply_to,
+                encode_json(&message.references)?,
+                raw,
+                identity.remote_id,
+                identity.folder,
+                identity.provider_updated_at,
+                warning,
+                now_unix(),
+            ],
+        )?;
+        if changed == 1 {
+            tx.execute("DELETE FROM outbox_parts WHERE outbox_id = ?1", [&id.0])?;
+            insert_parts(&tx, id, &attachments)?;
+        }
+        tx.commit()?;
+        Ok(changed == 1)
+    }
+
     pub fn delete_outbox(&self, id: &OutboxId) -> Result<bool, StoreError> {
         let changed = self
             .connection()
@@ -579,6 +909,22 @@ fn entry_from_row(row: &Row<'_>) -> Result<OutboxEntry, StoreError> {
     let receipt_operation: Option<String> = row.get(20)?;
     let receipt_remote_message: Option<String> = row.get(21)?;
     let receipt_remote_thread: Option<String> = row.get(22)?;
+    let draft_remote_id: Option<String> = row.get(25)?;
+    let draft_remote_folder: Option<String> = row.get(26)?;
+    let draft_sync_state: Option<String> = row.get(27)?;
+    let draft_provider_updated_at: Option<i64> = row.get(28)?;
+    let draft = DraftSync {
+        state: draft_sync_state
+            .as_deref()
+            .map(|value| {
+                DraftSyncState::from_db(value)
+                    .ok_or_else(|| StoreError::corrupt("outbox.draft_sync_state", value))
+            })
+            .transpose()?,
+        remote_id: draft_remote_id,
+        remote_folder: draft_remote_folder,
+        provider_updated_at: draft_provider_updated_at,
+    };
 
     let prepared = match (prepared_version, prepared_backend) {
         (Some(version), Some(backend)) => Some(PreparedSubmission {
@@ -621,6 +967,7 @@ fn entry_from_row(row: &Row<'_>) -> Result<OutboxEntry, StoreError> {
         retry_after: row.get(24)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
+        draft,
     })
 }
 
@@ -630,16 +977,21 @@ pub fn save_draft(store: &Store, message: OutgoingMessage) -> Result<OutboxId, S
 }
 
 /// Replace an existing draft's fields. The row keeps its id so the Drafts list
-/// stays stable while the user edits.
+/// stays stable while the user edits, and a pushed draft keeps its Message-ID
+/// and provider identity so the next push replaces the same provider copy.
 pub fn update_draft(
     store: &Store,
     id: &OutboxId,
     message: &OutgoingMessage,
 ) -> Result<(), StoreError> {
+    let current = store.outbox_entry(id)?;
     store.connection().execute(
         "UPDATE outbox SET
              account_id = ?1, to_json = ?2, cc_json = ?3, bcc_json = ?4,
              subject = ?5, body = ?6, in_reply_to = ?7, references_json = ?8,
+             draft_sync_state = CASE
+                 WHEN state = 'draft' AND draft_sync_state = 'synced' THEN 'dirty'
+                 ELSE draft_sync_state END,
              updated_at = ?9
          WHERE id = ?10",
         params![
@@ -655,6 +1007,37 @@ pub fn update_draft(
             id.0,
         ],
     )?;
+    let Some(current) = current else {
+        return Ok(());
+    };
+    if current.state != OutboxState::Draft {
+        return Ok(());
+    }
+    // Rebuild the draft bytes around the original Message-ID so the next push
+    // replaces the same provider draft with the edited content. Bytes that
+    // cannot be rendered yet — an empty compose window, an address the mail
+    // library refuses — are dropped rather than left stale on the row. The
+    // stored parts ride along: an imported draft's attachments must survive
+    // the edit, or the next push would replace the server copy with one that
+    // silently lost them.
+    let message_id = current.raw.as_deref().and_then(raw_message_id);
+    let parts = store.outbox_parts(id)?;
+    let from = store
+        .accounts()?
+        .into_iter()
+        .find(|account| account.id == message.account_id)
+        .map(|account| {
+            Address::new(
+                Some(account.display_name).filter(|name| !name.trim().is_empty()),
+                account.email,
+            )
+        });
+    let rebuilt = from
+        .and_then(|from| build_mime_for_draft(&from, message, &parts, message_id.as_deref()).ok());
+    match rebuilt {
+        Some(raw) => store.set_outbox_raw(id, &raw)?,
+        None => store.clear_outbox_raw(id)?,
+    }
     Ok(())
 }
 

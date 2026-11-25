@@ -12,6 +12,7 @@
 pub mod auth;
 pub mod client;
 mod contacts;
+mod drafts;
 pub mod keys;
 mod mailbox;
 mod normalize;
@@ -39,6 +40,7 @@ use crate::providers::{
 pub use auth::ProtonAuthentication;
 pub use client::{PROTON_APP_VERSION, ProtonClient, ProtonEndpoints};
 pub use contacts::ProtonAddressBook;
+pub use drafts::ProtonDrafts;
 pub use keys::{ProtonAddressKeys, ProtonKeyStores, UnlockedKeyStore};
 pub use mailbox::ProtonMailbox;
 pub use policy::{DeliverySecurity, ProtonRecipientPolicy, RecipientDelivery};
@@ -208,6 +210,7 @@ impl ProviderFactory for ProtonProviderFactory {
             client.clone(),
             contacts.clone(),
         )));
+        session.drafts = Some(Box::new(ProtonDrafts::new(client.clone(), account)));
         session.submission = Some(Box::new(ProtonSubmission::with_contact_store(
             client.clone(),
             account.clone(),

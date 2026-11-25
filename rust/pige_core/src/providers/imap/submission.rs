@@ -149,6 +149,23 @@ impl SubmissionService for ImapSubmission {
         _receipt: &SubmissionReceipt,
         ctx: &OperationContext,
     ) -> Result<(), ProviderError> {
+        self.append_sent_copy(request, ctx).await?;
+        // The finalize pass also removes the draft copy the sent message
+        // supersedes. A failure here leaves the row `Accepted`: the next pass
+        // proves the Sent copy exists (skipping the append) and retries only
+        // this cleanup.
+        self.delete_sent_draft(request, ctx).await
+    }
+}
+
+impl ImapSubmission {
+    /// Append the exact submitted bytes to the Sent folder, but only after
+    /// proving (via the Message-ID) that the copy is not already there.
+    async fn append_sent_copy(
+        &mut self,
+        request: &SubmissionRequest,
+        ctx: &OperationContext,
+    ) -> Result<(), ProviderError> {
         ctx.ensure_active()?;
         let Some(raw) = request
             .prepared
@@ -216,6 +233,64 @@ impl SubmissionService for ImapSubmission {
                 )
                 .with_source_detail(error.to_string())
             })
+    }
+
+    /// Remove the provider draft copy a sent message supersedes, located by
+    /// the stored draft identity (its Message-ID) inside the Drafts-role
+    /// folder. Nothing to find means nothing to remove.
+    async fn delete_sent_draft(
+        &mut self,
+        request: &SubmissionRequest,
+        ctx: &OperationContext,
+    ) -> Result<(), ProviderError> {
+        let Some(draft) = &request.draft else {
+            return Ok(());
+        };
+        ctx.ensure_active()?;
+        let mut imap = self.transports.imap(&self.account).await.map_err(|error| {
+            ProviderError::transient("could not reach the Drafts folder").with_source_detail(error)
+        })?;
+        let folders = imap
+            .list_folders()
+            .await
+            .map_err(sent_copy_transport_error)?;
+        // Prefer the folder the draft was pushed to; fall back to the
+        // Drafts-role folder (the copy may have been renamed along with it).
+        // No Drafts folder means no copy can exist.
+        let Some(folder) = folders
+            .iter()
+            .find(|folder| folder.name == draft.folder)
+            .or_else(|| {
+                folders
+                    .iter()
+                    .find(|folder| folder.kind == FolderKind::Drafts)
+            })
+        else {
+            return Ok(());
+        };
+
+        let remote = RemoteFolder {
+            name: folder.name.clone(),
+            delimiter: folder.delimiter.clone(),
+            kind: folder.kind,
+            selectable: true,
+        };
+        imap.select(&remote)
+            .await
+            .map_err(sent_copy_transport_error)?;
+
+        let query = format!("HEADER Message-ID \"{}\"", draft.remote_id.replace('"', ""));
+        let existing = imap.search(&query).await.map_err(|error| {
+            ProviderError::transient("the Drafts folder could not be checked before deleting")
+                .with_source_detail(error.to_string())
+        })?;
+        if existing.is_empty() {
+            return Ok(());
+        }
+        imap.delete_messages(&existing).await.map_err(|error| {
+            ProviderError::transient("the draft copy could not be removed")
+                .with_source_detail(error.to_string())
+        })
     }
 }
 

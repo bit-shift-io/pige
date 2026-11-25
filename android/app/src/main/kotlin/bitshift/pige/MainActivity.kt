@@ -34,9 +34,13 @@ class MainActivity : IcedActivity() {
 
     // Google Identity Services returns consent through our Activity, not a
     // redirect URI. The helper binds it to the Rust attempt id and answers only
-    // through the validated JNI payload.
+    // through the validated JNI payload. The SAF attachment pickers answer the
+    // pending save request the same way.
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (PigeBridge.onAttachmentActivityResult(requestCode, resultCode, data)) {
+            return
+        }
         if (GoogleAuthorization.onActivityResult(this, requestCode, resultCode, data)) {
             return
         }

@@ -752,13 +752,15 @@ fn validate_email(email: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The full-screen compact/medium compose surface.
+/// The compose surface. Full-screen on compact widths; on wider windows the
+/// shell places it in the reader pane slot as a navigation step. Back returns
+/// to the pane the composer was opened from, saving a non-empty form first.
 pub fn screen<'a>(_app: &'a App, compose: &'a ComposeState) -> Element<'a, Message> {
     let palette = theme::active();
     let leading = Some(components::icon_button(
-        icons::CLOSE,
-        "Close compose",
-        Message::ComposeClose,
+        icons::ARROW_BACK,
+        "Back",
+        Message::ComposeBack,
     ));
 
     let page = column![
@@ -780,16 +782,74 @@ pub fn screen<'a>(_app: &'a App, compose: &'a ComposeState) -> Element<'a, Messa
         .into()
 }
 
-/// The wide-window modal. It shares the dialog scrim and action layout but is
-/// wider than a confirmation card so the message is comfortable to edit.
-pub fn modal<'a>(_app: &'a App, compose: &'a ComposeState) -> Element<'a, Message> {
+/// The composer docked under the reader: a fixed-height surface with a
+/// collapse chevron. Collapsed, it is just its app bar.
+pub fn docked_screen<'a>(app: &'a App, compose: &'a ComposeState) -> Element<'a, Message> {
     let palette = theme::active();
-    components::dialog_sized(
-        compose.title(),
-        form(compose, Length::Fixed(palette.metrics.compose_body_height)),
-        action_buttons(compose),
-        palette.metrics.compose_width,
-    )
+    let collapse = components::icon_button(
+        if app.compose_collapsed {
+            icons::EXPAND_LESS
+        } else {
+            icons::EXPAND_MORE
+        },
+        if app.compose_collapsed {
+            "Restore composer"
+        } else {
+            "Collapse composer"
+        },
+        Message::ComposeCollapseToggled,
+    );
+    if app.compose_collapsed {
+        return container(components::app_bar(
+            &collapsed_title(compose),
+            None,
+            vec![collapse],
+        ))
+        .width(Fill)
+        .height(Length::Fixed(palette.metrics.app_bar_height))
+        .style(components::pane_style(PaneTone::Surface))
+        .into();
+    }
+
+    let leading = Some(components::icon_button(
+        icons::ARROW_BACK,
+        "Back",
+        Message::ComposeBack,
+    ));
+    let page = column![
+        components::app_bar(compose.title(), leading, vec![collapse]),
+        components::scroller(form(compose, Length::Fill)),
+        action_bar(compose),
+    ]
+    .spacing(0)
+    .width(Fill)
+    .height(Fill);
+
+    container(page)
+        .width(Fill)
+        .height(Length::Fixed(docked_height(app)))
+        .style(components::pane_style(PaneTone::Surface))
+        .into()
+}
+
+/// The docked composer's pixel height: the collapsed bar, or the user's split
+/// of the pane clamped so both the composer and the reader above stay usable.
+fn docked_height(app: &App) -> f32 {
+    let pane = app.reader_pane_height();
+    let floor = crate::app::COMPOSER_MIN_HEIGHT.min(pane.max(1.0));
+    (app.compose_split * pane).clamp(floor, (pane - crate::app::READER_MIN_HEIGHT).max(floor))
+}
+
+/// The collapsed bar's label: the draft's own subject when there is one — a
+/// collapsed reply identified only as "Reply" is less useful than its subject
+/// — falling back to the category title while the subject is empty.
+fn collapsed_title(compose: &ComposeState) -> String {
+    let subject = compose.subject.trim();
+    if subject.is_empty() {
+        compose.title().to_string()
+    } else {
+        subject.to_string()
+    }
 }
 
 fn form<'a>(compose: &'a ComposeState, body_height: Length) -> Element<'a, Message> {
@@ -950,6 +1010,45 @@ fn action_buttons<'a>(compose: &'a ComposeState) -> Vec<Element<'a, Message>> {
 mod tests {
     use super::*;
     use pige_core::api::{RecipientSuggestion, SuggestionSource};
+
+    #[test]
+    fn compose_screen_builds_for_the_pane_and_the_full_screen() {
+        let app = crate::app::App::for_test();
+        let compose = ComposeState::new(pige_core::account::AccountId("acc".into()));
+
+        // The same surface renders full-screen on compact and in the reader
+        // pane slot on wider windows; both must build.
+        let _ = screen(&app, &compose);
+    }
+
+    #[test]
+    fn the_collapsed_bar_names_the_draft_by_its_subject() {
+        let mut compose = ComposeState::new(pige_core::account::AccountId("acc".into()));
+        // No subject yet: the category title stands in.
+        assert_eq!(collapsed_title(&compose), "New message");
+        compose.subject = "  Q3 report notes  ".to_string();
+        assert_eq!(collapsed_title(&compose), "Q3 report notes");
+        // A reply with a subject is named by the subject, not "Reply".
+        compose.in_reply_to = Some("<parent@example.com>".to_string());
+        assert_eq!(collapsed_title(&compose), "Q3 report notes");
+    }
+
+    #[test]
+    fn docked_screen_builds_collapsed_and_expanded() {
+        let mut app = crate::app::App::for_test();
+        app.size = iced::Size::new(1300.0, 800.0);
+        let compose = ComposeState::new(pige_core::account::AccountId("acc".into()));
+
+        // Expanded: the split shares the pane; collapsed: a slim bar.
+        let _ = docked_screen(&app, &compose);
+        app.compose_collapsed = true;
+        let _ = docked_screen(&app, &compose);
+
+        // A pane too short for both minima: the clamp degrades gracefully.
+        app.size = iced::Size::new(1300.0, 200.0);
+        app.compose_collapsed = false;
+        let _ = docked_screen(&app, &compose);
+    }
 
     #[test]
     fn external_ordinary_warning_is_not_encryption_badge() {

@@ -39,6 +39,13 @@ pub enum CoreEvent {
     },
     /// The platform's Back gesture/button asked the UI to move back.
     BackPressed,
+    /// The Android SAF document/tree picker returned for a pending attachment
+    /// save. `request` echoes the id from the launch call; `uri` is the picked
+    /// target, or `None` when the user cancelled.
+    AttachmentDestinationPicked {
+        request: String,
+        uri: Option<String>,
+    },
     /// A recoverable failure, already formatted for display.
     Error(String),
 }
@@ -60,4 +67,11 @@ pub fn subscribe() -> broadcast::Receiver<CoreEvent> {
 /// example a WorkManager process with no window) the event is dropped.
 pub fn back_pressed() {
     let _ = sender().send(CoreEvent::BackPressed);
+}
+
+/// Report the Android SAF picker's answer for a pending attachment save.
+/// Best-effort like [`back_pressed`]: with no UI subscribed the result is
+/// dropped and the pending request stays until it is superseded.
+pub fn attachment_destination_picked(request: String, uri: Option<String>) {
+    let _ = sender().send(CoreEvent::AttachmentDestinationPicked { request, uri });
 }
