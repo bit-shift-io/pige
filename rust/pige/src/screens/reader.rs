@@ -382,9 +382,9 @@ pub fn move_picker_modal<'a>(app: &'a App) -> Element<'a, Message> {
         ));
     }
     if !any {
-        list = list.push(components::styled_text(
+        list = list.push(components::role_text(
             "No other folders to move to.".to_string(),
-            palette.role(TextRole::BodyMedium),
+            TextRole::BodyMedium,
             palette.on_surface_variant,
         ));
     }
@@ -431,34 +431,22 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
         } else {
             palette.on_surface_variant
         };
-        content = content.push(
-            container(components::styled_text(
-                badge.label().to_string(),
-                palette.role(TextRole::LabelMedium),
-                color,
-            ))
-            .width(Fill)
-            .padding([0.0, palette.space.lg]),
-        );
+        content = content.push(components::inset_line(components::role_text(
+            badge.label().to_string(),
+            TextRole::LabelMedium,
+            color,
+        )));
     }
 
     // Body, or a clear state when it is unavailable. Remote images remain
     // "[image blocked]" placeholders: v1 fetches no remote bytes.
     match reader_body_kind(latest) {
         ReaderBody::Loading => {
-            content = content.push(
-                container(components::spinner(app.spin_phase as f32))
-                    .center_x(Fill)
-                    .padding(palette.space.lg),
-            );
+            content = content.push(components::loading(app.spin_phase as f32));
         }
         ReaderBody::Document => match app.html_view(&latest.id) {
             crate::html_render::HtmlView::Pending => {
-                content = content.push(
-                    container(components::spinner(app.spin_phase as f32))
-                        .center_x(Fill)
-                        .padding(palette.space.lg),
-                );
+                content = content.push(components::loading(app.spin_phase as f32));
             }
             crate::html_render::HtmlView::Page(outcome) => {
                 content = content.push(rendered_page_bar(latest, outcome));
@@ -471,14 +459,9 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
                     .padding([palette.space.xs, palette.space.lg]),
                 );
                 if outcome.page.truncated {
-                    content = content.push(
-                        container(components::styled_text(
-                            "This message is very long; the rest is shown in the simplified view.",
-                            palette.role(TextRole::LabelMedium),
-                            palette.on_surface_variant,
-                        ))
-                        .padding([palette.space.xs, palette.space.lg]),
-                    );
+                    content = content.push(components::inset_line(components::supporting_text(
+                        "This message is very long; the rest is shown in the simplified view.",
+                    )));
                 }
             }
             crate::html_render::HtmlView::Simplified => {
@@ -502,9 +485,9 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
         },
         ReaderBody::TooLarge => {
             content = content.push(
-                container(components::styled_text(
+                container(components::role_text(
                     "This message is too large to display.",
-                    palette.role(TextRole::BodyMedium),
+                    TextRole::BodyMedium,
                     palette.on_surface_variant,
                 ))
                 .width(Fill)
@@ -517,9 +500,9 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
                 _ => "the message could not be opened",
             };
             content = content.push(
-                container(components::styled_text(
+                container(components::role_text(
                     format!("This message could not be opened: {reason}"),
-                    palette.role(TextRole::BodyMedium),
+                    TextRole::BodyMedium,
                     palette.on_surface_variant,
                 ))
                 .width(Fill)
@@ -528,9 +511,9 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
         }
         ReaderBody::Missing => {
             content = content.push(
-                container(components::styled_text(
+                container(components::role_text(
                     "This message has no readable body, or it could not be loaded.",
-                    palette.role(TextRole::BodyMedium),
+                    TextRole::BodyMedium,
                     palette.on_surface_variant,
                 ))
                 .width(Fill)
@@ -567,11 +550,7 @@ fn rendered_page_bar<'a>(
         } else {
             format!("{} images not loaded", outcome.remote_images)
         };
-        bar = bar.push(components::styled_text(
-            note,
-            palette.role(TextRole::LabelMedium),
-            palette.on_surface_variant,
-        ));
+        bar = bar.push(components::supporting_text(note));
         if pige_core::api::render::remote_images_supported() {
             bar = bar.push(components::chip(
                 "Load images",
@@ -604,11 +583,9 @@ fn simplified_bar<'a>(app: &'a App, latest: &'a MessageSummary) -> Option<Elemen
     }
     let mut bar = row![].spacing(palette.space.sm).align_y(Alignment::Center);
     if let Some(reason) = failure {
-        bar = bar.push(components::styled_text(
-            format!("Could not render this message: {reason}"),
-            palette.role(TextRole::LabelMedium),
-            palette.on_surface_variant,
-        ));
+        bar = bar.push(components::supporting_text(format!(
+            "Could not render this message: {reason}"
+        )));
     }
     bar = bar.push(space::horizontal());
     bar = bar.push(components::chip(
@@ -638,9 +615,9 @@ fn header<'a>(detail: &'a ConversationDetail) -> Element<'a, Message> {
     };
 
     let mut column_el = column![].spacing(palette.space.xs).width(Fill);
-    column_el = column_el.push(components::styled_text(
+    column_el = column_el.push(components::role_text(
         subject.to_string(),
-        palette.role(TextRole::TitleLarge),
+        TextRole::TitleLarge,
         palette.on_surface,
     ));
 
@@ -656,23 +633,23 @@ fn header<'a>(detail: &'a ConversationDetail) -> Element<'a, Message> {
             palette.metrics.avatar_size,
         );
         let mut meta = column![].spacing(0);
-        meta = meta.push(components::styled_text(
+        meta = meta.push(components::role_text(
             sender.to_string(),
-            palette.role(TextRole::TitleMedium),
+            TextRole::TitleMedium,
             palette.on_surface,
         ));
         if !latest.to.is_empty() {
-            meta = meta.push(components::styled_text(
+            meta = meta.push(components::role_text(
                 format!("To {}", latest.to),
-                palette.role(TextRole::BodySmall),
+                TextRole::BodySmall,
                 palette.on_surface_variant,
             ));
         }
         let date = crate::format_full_date(latest.date);
         if !date.is_empty() {
-            meta = meta.push(components::styled_text(
+            meta = meta.push(components::role_text(
                 date,
-                palette.role(TextRole::BodySmall),
+                TextRole::BodySmall,
                 palette.on_surface_variant,
             ));
         }
@@ -764,15 +741,15 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     let date = crate::format_full_date(message.date);
 
     let mut meta = row![].spacing(palette.space.sm).align_y(Alignment::Center);
-    meta = meta.push(components::styled_text(
+    meta = meta.push(components::role_text(
         sender,
-        palette.role(TextRole::TitleSmall),
+        TextRole::TitleSmall,
         palette.on_surface,
     ));
     if !date.is_empty() {
-        meta = meta.push(components::styled_text(
+        meta = meta.push(components::role_text(
             date,
-            palette.role(TextRole::BodySmall),
+            TextRole::BodySmall,
             palette.on_surface_variant,
         ));
     }
@@ -781,9 +758,9 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     card = card.push(meta);
     match &message.body {
         Some(MessageBody::Loading) => {
-            card = card.push(components::styled_text(
+            card = card.push(components::role_text(
                 "Downloading…",
-                palette.role(TextRole::LabelSmall),
+                TextRole::LabelSmall,
                 palette.on_surface_variant,
             ));
         }
@@ -799,16 +776,16 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
             }
         }
         Some(MessageBody::TooLarge) => {
-            card = card.push(components::styled_text(
+            card = card.push(components::role_text(
                 "This message is too large to display.",
-                palette.role(TextRole::BodySmall),
+                TextRole::BodySmall,
                 palette.on_surface_variant,
             ));
         }
         Some(MessageBody::Failed(reason)) => {
-            card = card.push(components::styled_text(
+            card = card.push(components::role_text(
                 format!("This message could not be opened: {reason}"),
-                palette.role(TextRole::BodySmall),
+                TextRole::BodySmall,
                 palette.on_surface_variant,
             ));
             card = card.push(components::button(
@@ -819,9 +796,9 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
         }
         None => {
             if !message.snippet.trim().is_empty() {
-                card = card.push(components::styled_text(
+                card = card.push(components::role_text(
                     message.snippet.clone(),
-                    palette.role(TextRole::BodySmall),
+                    TextRole::BodySmall,
                     palette.on_surface_variant,
                 ));
             }

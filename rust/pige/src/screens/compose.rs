@@ -3,8 +3,8 @@
 //! The screen is pure state and layout; sending, saving, and discarding all run
 //! through `Task::perform` in `update`. v1 is deliberately plain text only.
 
-use iced::widget::{column, container, row, text_editor};
-use iced::{Alignment, Element, Fill, Length};
+use iced::widget::{column, container, text_editor};
+use iced::{Element, Fill, Length};
 use pige_core::account::AccountId;
 use pige_core::api::{DeliveryPreview, DeliveryPreviewError, RecipientSuggestion};
 use pige_core::mail::Address;
@@ -895,8 +895,7 @@ fn form<'a>(app: &'a App, compose: &'a ComposeState, body_height: Length) -> Ele
     if let Some(from) = from {
         fields = fields.push(components::compose_line(
             Some("From"),
-            components::styled_text(from, palette.role(TextRole::BodyLarge), palette.on_surface)
-                .into(),
+            components::role_text(from, TextRole::BodyLarge, palette.on_surface).into(),
             None,
         ));
     }
@@ -923,9 +922,9 @@ fn form<'a>(app: &'a App, compose: &'a ComposeState, body_height: Length) -> Ele
         }
     }
     if let Some(notice) = delivery_notice(&compose.delivery) {
-        fields = fields.push(note(components::styled_text(
+        fields = fields.push(note(components::role_text(
             notice.message,
-            palette.role(TextRole::BodyMedium),
+            TextRole::BodyMedium,
             if notice.warning {
                 palette.error
             } else if notice.encrypted {
@@ -951,16 +950,16 @@ fn form<'a>(app: &'a App, compose: &'a ComposeState, body_height: Length) -> Ele
         ));
 
     if let Some(notice) = &compose.notice {
-        fields = fields.push(note(components::styled_text(
+        fields = fields.push(note(components::role_text(
             notice.clone(),
-            palette.role(TextRole::BodyMedium),
+            TextRole::BodyMedium,
             palette.error,
         )));
     }
     if compose.busy {
-        fields = fields.push(note(components::styled_text(
+        fields = fields.push(note(components::role_text(
             "Working…",
-            palette.role(TextRole::BodyMedium),
+            TextRole::BodyMedium,
             palette.on_surface_variant,
         )));
     }
@@ -969,11 +968,7 @@ fn form<'a>(app: &'a App, compose: &'a ComposeState, body_height: Length) -> Ele
 
 /// A status line under the compose lines, inset like their content.
 fn note<'a>(text: iced::widget::Text<'a>) -> Element<'a, Message> {
-    let palette = theme::active();
-    container(text)
-        .width(Fill)
-        .padding([palette.space.xs, palette.space.lg])
-        .into()
+    components::inset_line(text)
 }
 
 fn recipient_field_with_suggestions<'a>(
@@ -1041,15 +1036,10 @@ fn suggestion_panel_for<'a>(
 
 fn action_bar<'a>(compose: &'a ComposeState) -> Element<'a, Message> {
     let palette = theme::active();
-    container(
-        row![iced::widget::space().width(Fill)]
-            .push(row(action_buttons(compose)).spacing(palette.space.sm))
-            .align_y(Alignment::Center)
-            .width(Fill),
-    )
-    .width(Fill)
-    .padding([palette.space.sm, palette.space.lg])
-    .into()
+    container(components::action_row(action_buttons(compose)))
+        .width(Fill)
+        .padding([palette.space.sm, palette.space.lg])
+        .into()
 }
 
 fn action_buttons<'a>(compose: &'a ComposeState) -> Vec<Element<'a, Message>> {

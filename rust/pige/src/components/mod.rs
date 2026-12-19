@@ -32,6 +32,7 @@ pub mod dialog;
 pub mod edge_strip;
 pub mod elastic_scroll;
 pub mod fields;
+pub mod forms;
 pub mod html_page;
 pub mod label;
 pub mod menu;
@@ -48,6 +49,10 @@ pub use chips::{attachment_chip, chip, format_size, swatch};
 pub use chrome::{app_bar, app_bar_actions, empty_state, toast};
 pub use dialog::{dialog, dialog_sized};
 pub use fields::{compose_line, line_input, password_field, search_field, text_area, text_field};
+pub use forms::{
+    action_row, choice_chips, group_label, inset_line, loading, notice_bar, role_text,
+    section_card, setting, supporting_text, toggle_chips,
+};
 pub use menu::{MenuAnchor, MenuItem, menu, menu_overlay};
 pub use recipient_suggestions::{SuggestionNavigation, recipient_field, suggestion_panel};
 pub use rows::{

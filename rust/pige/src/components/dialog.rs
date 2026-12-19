@@ -1,7 +1,7 @@
 //! Modal dialog cards: a scrim, an elevated card, a title, body and actions.
 
-use iced::widget::{column, container, row, space};
-use iced::{Alignment, Element, Fill, Length, Shadow, Vector};
+use iced::widget::{column, container};
+use iced::{Element, Fill, Length, Shadow, Vector};
 
 use crate::Message;
 use crate::components::styled_text;
@@ -29,13 +29,7 @@ pub fn dialog_sized<'a>(
     let palette = theme::active();
     let title_style = palette.role(TextRole::TitleLarge);
 
-    let mut action_row = row![space().width(Fill)]
-        .spacing(palette.space.sm)
-        .align_y(Alignment::Center)
-        .width(Fill);
-    for action in actions {
-        action_row = action_row.push(action);
-    }
+    let action_row = crate::components::action_row(actions);
 
     let card = container(
         column![

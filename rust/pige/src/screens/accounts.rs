@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{column, container, row, space, stack};
+use iced::widget::{column, container, row, stack};
 use iced::{Alignment, Element, Fill};
 use pige_core::account::{
     ACCOUNT_COLORS, Account, AccountId, NO_ACCOUNT_COLOR, Security,
@@ -550,7 +550,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
         .height(Fill);
 
     if let Some(notice) = &app.accounts.notice {
-        page = page.push(notice_bar(notice));
+        page = page.push(components::notice_bar(notice));
     }
 
     let body: Element<'a, Message> = if let Some(form) = &app.accounts.form {
@@ -643,21 +643,17 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
         // The address on its own line so a long one never crowds the
         // buttons; Edit and Remove sit together at the bottom of the card.
         let header = column![
-            styled(
+            components::role_text(
                 account.email.clone(),
                 TextRole::BodyLarge,
-                palette.on_surface,
+                palette.on_surface
             ),
             row![
-                styled(
-                    provider_label,
-                    TextRole::LabelMedium,
-                    palette.on_surface_variant
-                ),
-                styled(
+                components::supporting_text(provider_label),
+                components::role_text(
                     account.unavailable_reason.clone().unwrap_or_default(),
                     TextRole::LabelMedium,
-                    palette.error,
+                    palette.error
                 )
                 .width(Fill),
             ]
@@ -667,8 +663,7 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
         .spacing(palette.space.xs)
         .width(Fill);
 
-        let manage_row = row![
-            space().width(Fill),
+        let manage_row = components::action_row(vec![
             components::button(
                 "Edit settings",
                 ButtonVariant::Outlined,
@@ -679,10 +674,7 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
                 ButtonVariant::Danger,
                 Message::AccountRemove(account.id.clone()),
             ),
-        ]
-        .spacing(palette.space.sm)
-        .align_y(Alignment::Center)
-        .width(Fill);
+        ]);
 
         let label_row = row![
             components::text_field("Label", label, {
@@ -821,7 +813,7 @@ fn color_picker<'a>(account: &'a AccountSummary) -> Element<'a, Message> {
 
     // Swatches wrap onto a second line on narrow screens instead of clipping.
     row![
-        styled("Colour", TextRole::LabelMedium, palette.on_surface_variant),
+        components::supporting_text("Colour"),
         swatches.wrap().vertical_spacing(palette.space.sm),
     ]
     .spacing(palette.space.sm)
@@ -847,9 +839,13 @@ fn form_view<'a>(
     let is_google = form.method == AccountMethod::Google;
     let is_proton = form.method == AccountMethod::Proton;
 
-    let mut fields = column![styled(title, TextRole::TitleMedium, palette.on_surface)]
-        .spacing(palette.space.md)
-        .width(Fill);
+    let mut fields = column![components::role_text(
+        title,
+        TextRole::TitleMedium,
+        palette.on_surface
+    )]
+    .spacing(palette.space.md)
+    .width(Fill);
 
     if !form.native && form.editing.is_none() {
         let mut methods = row![].spacing(palette.space.sm).align_y(Alignment::Center);
@@ -860,10 +856,8 @@ fn form_view<'a>(
                 Message::AccountMethodChanged(AccountMethod::Google),
             ));
         } else {
-            methods = methods.push(styled(
+            methods = methods.push(components::supporting_text(
                 "Google account (not available in this build)",
-                TextRole::LabelMedium,
-                palette.on_surface_variant,
             ));
         }
         if proton_available {
@@ -873,10 +867,8 @@ fn form_view<'a>(
                 Message::AccountMethodChanged(AccountMethod::Proton),
             ));
         } else {
-            methods = methods.push(styled(
+            methods = methods.push(components::supporting_text(
                 "Proton account (not available in this build)",
-                TextRole::LabelMedium,
-                palette.on_surface_variant,
             ));
         }
         methods = methods.push(components::chip(
@@ -885,26 +877,18 @@ fn form_view<'a>(
             Message::AccountMethodChanged(AccountMethod::Imap),
         ));
         fields = fields
-            .push(styled(
-                "Account type",
-                TextRole::LabelLarge,
-                palette.on_surface,
-            ))
-            .push(methods);
+            .push(components::group_label("Account type"))
+            .push(methods.wrap().vertical_spacing(palette.space.sm));
     }
 
     if is_google {
-        fields = fields.push(styled(
-            if form.native {
+        fields = fields.push(components::role_text(if form.native {
                 "Reconnect this account with Google. No password is stored, and existing local mail stays cached."
             } else {
                 "Sign in with Google in your browser. Pige stores no password and uses Gmail's native API instead of IMAP."
-            },
-            TextRole::BodyMedium,
-            palette.on_surface_variant,
-        ));
+            }, TextRole::BodyMedium, palette.on_surface_variant));
         if form.editing.is_some() {
-            fields = fields.push(styled(
+            fields = fields.push(components::role_text(
                 format!("{} — {}", form.label, form.email),
                 TextRole::LabelMedium,
                 palette.on_surface,
@@ -929,7 +913,7 @@ fn form_view<'a>(
                 ));
         }
     } else if is_proton {
-        fields = fields.push(styled(
+        fields = fields.push(components::role_text(
             proton_setup_copy(),
             TextRole::BodyMedium,
             palette.on_surface_variant,
@@ -952,10 +936,18 @@ fn form_view<'a>(
                 Message::ProtonContactsToggled(!form.proton_contacts),
             ));
         if let TestState::Failed(error) = &form.test {
-            fields = fields.push(styled(error.clone(), TextRole::BodyMedium, palette.error));
+            fields = fields.push(components::role_text(
+                error.clone(),
+                TextRole::BodyMedium,
+                palette.error,
+            ));
         }
         if let Some(prompt) = form.proton_prompt() {
-            fields = fields.push(styled(prompt, TextRole::BodyMedium, palette.on_surface));
+            fields = fields.push(components::role_text(
+                prompt,
+                TextRole::BodyMedium,
+                palette.on_surface,
+            ));
             if form.proton_accepts_answer() {
                 fields = fields.push(components::password_field(
                     "Proton answer",
@@ -1002,27 +994,15 @@ fn form_view<'a>(
                 &form.password,
                 |value| Message::AccountPasswordChanged(crate::message::Password::new(value)),
             ))
-            .push(styled(
-                if form.editing.is_some() {
-                    "Re-enter the password to test and save this account."
-                } else {
-                    "Use an app password where your provider requires one."
-                },
-                TextRole::LabelMedium,
-                palette.on_surface_variant,
-            ))
-            .push(styled(
-                "IMAP provider",
-                TextRole::LabelLarge,
-                palette.on_surface,
-            ))
-            .push(providers)
-            .push(styled(
-                form.preset.hint(),
-                TextRole::LabelMedium,
-                palette.on_surface_variant,
-            ))
-            .push(styled("IMAP", TextRole::LabelLarge, palette.on_surface))
+            .push(components::supporting_text(if form.editing.is_some() {
+                "Re-enter the password to test and save this account."
+            } else {
+                "Use an app password where your provider requires one."
+            }))
+            .push(components::group_label("IMAP provider"))
+            .push(providers.wrap().vertical_spacing(palette.space.sm))
+            .push(components::supporting_text(form.preset.hint()))
+            .push(components::group_label("IMAP"))
             .push(components::text_field("Host", &form.imap_host, |value| {
                 Message::AccountFieldChanged(AccountField::ImapHost, value)
             }))
@@ -1035,7 +1015,7 @@ fn form_view<'a>(
                 Message::AccountImapSecurityChanged(Security::Tls),
                 Message::AccountImapSecurityChanged(Security::StartTls),
             ))
-            .push(styled("SMTP", TextRole::LabelLarge, palette.on_surface))
+            .push(components::group_label("SMTP"))
             .push(components::text_field("Host", &form.smtp_host, |value| {
                 Message::AccountFieldChanged(AccountField::SmtpHost, value)
             }))
@@ -1052,27 +1032,31 @@ fn form_view<'a>(
         match &form.test {
             TestState::Idle => {}
             TestState::Testing => {
-                fields = fields.push(styled(
+                fields = fields.push(components::role_text(
                     "Testing connection…",
                     TextRole::BodyMedium,
                     palette.on_surface_variant,
                 ));
             }
             TestState::Passed => {
-                fields = fields.push(styled(
+                fields = fields.push(components::role_text(
                     "Connection works.",
                     TextRole::BodyMedium,
                     palette.primary,
                 ));
             }
             TestState::Failed(error) => {
-                fields = fields.push(styled(error.clone(), TextRole::BodyMedium, palette.error));
+                fields = fields.push(components::role_text(
+                    error.clone(),
+                    TextRole::BodyMedium,
+                    palette.error,
+                ));
             }
         }
     }
 
     let actions = if form.busy {
-        row![styled(
+        row![components::role_text(
             "Working…",
             TextRole::BodyMedium,
             palette.on_surface_variant
@@ -1138,10 +1122,8 @@ fn form_view<'a>(
                 ));
             }
         } else {
-            actions = actions.push(styled(
+            actions = actions.push(components::supporting_text(
                 "Native Proton is not available in this build.",
-                TextRole::LabelMedium,
-                palette.on_surface_variant,
             ));
         }
         actions
@@ -1213,7 +1195,7 @@ fn security_row<'a>(
 ) -> Element<'a, Message> {
     let palette = theme::active();
     row![
-        styled(label, TextRole::LabelMedium, palette.on_surface_variant),
+        components::supporting_text(label),
         components::chip("TLS", current == Security::Tls, tls),
         components::chip("STARTTLS", current == Security::StartTls, starttls),
     ]
@@ -1224,30 +1206,6 @@ fn security_row<'a>(
 
 /// A neutral status line ("Account colour updated.", "sign-in was
 /// cancelled"); these are confirmations, not errors, so not error-red.
-fn notice_bar<'a>(message: &str) -> Element<'a, Message> {
-    let palette = theme::active();
-    container(styled(
-        message.to_string(),
-        TextRole::BodyMedium,
-        palette.on_secondary_container,
-    ))
-    .width(Fill)
-    .padding([palette.space.sm, palette.space.lg])
-    .style(move |_| container::Style {
-        background: Some(palette.secondary_container.into()),
-        text_color: Some(palette.on_secondary_container),
-        ..Default::default()
-    })
-    .into()
-}
-
-fn styled<'a>(
-    value: impl Into<String>,
-    role: TextRole,
-    color: iced::Color,
-) -> iced::widget::Text<'a> {
-    components::styled_text(value.into(), theme::active().role(role), color)
-}
 
 #[cfg(test)]
 mod tests {
