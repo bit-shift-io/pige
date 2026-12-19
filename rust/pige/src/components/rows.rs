@@ -43,6 +43,10 @@ pub enum FolderKind {
     Spam,
     Trash,
     Custom,
+    Important,
+    /// The fold/unfold row for an account's less-used folders.
+    More,
+    Less,
     Settings,
 }
 
@@ -60,6 +64,9 @@ impl FolderKind {
             FolderKind::Spam => icons::REPORT,
             FolderKind::Trash => icons::DELETE,
             FolderKind::Custom => icons::FOLDER,
+            FolderKind::Important => icons::LABEL,
+            FolderKind::More => icons::EXPAND_MORE,
+            FolderKind::Less => icons::EXPAND_LESS,
             FolderKind::Settings => icons::SETTINGS,
         }
     }
@@ -398,6 +405,9 @@ mod tests {
             FolderKind::Spam,
             FolderKind::Trash,
             FolderKind::Custom,
+            FolderKind::Important,
+            FolderKind::More,
+            FolderKind::Less,
             FolderKind::Settings,
         ] {
             assert!(kind.glyph() as u32 >= 0xe000);

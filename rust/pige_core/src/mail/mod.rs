@@ -199,9 +199,91 @@ pub struct Folder {
     pub uidnext: Option<u32>,
 }
 
+/// How long an opened folder stays above its account's folded "More" group.
+pub const RECENT_FOLDER_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Which of an account's folders navigation shows above its folded "More"
+/// group: Inbox always, plus every folder opened in the last
+/// [`RECENT_FOLDER_SECS`] (a week) before `now`. When folding would hide at
+/// most one folder, everything is shown.
+pub fn recent_folders(
+    folders: &[(FolderId, FolderKind)],
+    last_opened: &std::collections::HashMap<FolderId, i64>,
+    now: i64,
+) -> std::collections::HashSet<FolderId> {
+    let shown: std::collections::HashSet<FolderId> = folders
+        .iter()
+        .filter(|(id, kind)| {
+            *kind == FolderKind::Inbox
+                || last_opened
+                    .get(id)
+                    .is_some_and(|at| now - at <= RECENT_FOLDER_SECS)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if folders.len().saturating_sub(shown.len()) <= 1 {
+        return folders.iter().map(|(id, _)| id.clone()).collect();
+    }
+    shown
+}
+
 #[cfg(test)]
 mod folder_name_tests {
-    use super::{FolderKind, folder_display_name, folder_order, is_hidden_container};
+    use super::{
+        FolderId, FolderKind, folder_display_name, folder_order, is_hidden_container,
+        recent_folders,
+    };
+    use std::collections::HashMap;
+
+    fn ids(names: &[&str]) -> std::collections::HashSet<FolderId> {
+        names
+            .iter()
+            .map(|name| FolderId(name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn recent_folders_are_inbox_and_those_opened_this_week() {
+        const DAY: i64 = 24 * 60 * 60;
+        let now = 100 * DAY;
+        let folders: Vec<(FolderId, FolderKind)> = [
+            ("inbox", FolderKind::Inbox),
+            ("sent", FolderKind::Sent),
+            ("drafts", FolderKind::Drafts),
+            ("spam", FolderKind::Junk),
+            ("store", FolderKind::Other),
+            ("receipts", FolderKind::Other),
+        ]
+        .iter()
+        .map(|(id, kind)| (FolderId(id.to_string()), *kind))
+        .collect();
+        let opened = |list: &[(&str, i64)]| -> HashMap<FolderId, i64> {
+            list.iter()
+                .map(|(id, at)| (FolderId(id.to_string()), *at))
+                .collect()
+        };
+
+        // Nothing opened: just Inbox.
+        assert_eq!(
+            recent_folders(&folders, &HashMap::new(), now),
+            ids(&["inbox"])
+        );
+        // Opened within the week stays; opened eight days ago drops off.
+        assert_eq!(
+            recent_folders(
+                &folders,
+                &opened(&[
+                    ("store", now - DAY),
+                    ("sent", now - 7 * DAY),
+                    ("receipts", now - 8 * DAY)
+                ]),
+                now,
+            ),
+            ids(&["inbox", "store", "sent"])
+        );
+        // Folding that would hide a single folder shows everything instead.
+        assert_eq!(recent_folders(&folders[..2], &HashMap::new(), now).len(), 2);
+    }
 
     #[test]
     fn gmail_folders_sort_like_gmail_and_hide_the_container() {

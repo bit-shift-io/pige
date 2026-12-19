@@ -310,6 +310,9 @@ pub async fn select_folder(id: &FolderId) -> Result<ModelSnapshot, String> {
         state.selected_folder = Some(id.clone());
         state.unified_selected = false;
         state.conversation_limit = INITIAL_PAGE;
+        if let Err(error) = state.store.record_folder_open(id, now_unix()) {
+            log::debug!("record folder open {id}: {error}");
+        }
         state.invalidate_open();
         state.selected_conversation = None;
         state.server_more = None;

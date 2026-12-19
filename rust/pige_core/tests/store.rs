@@ -174,6 +174,24 @@ fn account_and_folder_round_trip() {
 }
 
 #[test]
+fn folder_opens_keep_the_latest_time() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir);
+    let account = account();
+    store.upsert_account(&account).unwrap();
+    let folder = folder(&account.id);
+    store.upsert_folder(&folder).unwrap();
+
+    assert!(store.folder_last_opened(&account.id).unwrap().is_empty());
+    store.record_folder_open(&folder.id, 100).unwrap();
+    store.record_folder_open(&folder.id, 250).unwrap();
+    assert_eq!(
+        store.folder_last_opened(&account.id).unwrap(),
+        vec![(folder.id.clone(), 250)]
+    );
+}
+
+#[test]
 fn schema_version_is_recorded() {
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir);

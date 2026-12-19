@@ -33,13 +33,38 @@ pub fn navigation<'a>(app: &'a App) -> Element<'a, Message> {
             section.unread,
             Message::ToggleAccount(section.account_id.clone()),
         ));
-        for folder in &section.folders {
+        let row = |folder: &crate::app::SectionFolder| {
             let selected = app.snapshot.selected_folder.as_ref() == Some(&folder.id);
-            body = body.push(components::folder_row(
+            components::folder_row(
                 folder.view.clone(),
                 selected,
                 Message::SelectFolder(folder.id.clone()),
+            )
+        };
+        for folder in &section.folders {
+            body = body.push(row(folder));
+        }
+        // Folders not opened in the last week fold under "More".
+        if !section.more.is_empty() {
+            let open = app.more_open.contains(&section.account_id);
+            body = body.push(components::folder_row(
+                FolderView {
+                    name: if open { "Less" } else { "More" }.to_string(),
+                    kind: if open {
+                        components::FolderKind::Less
+                    } else {
+                        components::FolderKind::More
+                    },
+                    unread: 0,
+                },
+                false,
+                Message::ToggleMoreFolders(section.account_id.clone()),
             ));
+            if open {
+                for folder in &section.more {
+                    body = body.push(row(folder));
+                }
+            }
         }
     }
 

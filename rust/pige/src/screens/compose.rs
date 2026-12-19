@@ -193,6 +193,9 @@ pub struct ComposeState {
     pub delivery_generation: u64,
     /// Cc and Bcc lines are hidden until asked for, or while either holds text.
     pub show_cc_bcc: bool,
+    /// A reopened draft as it was loaded, so closing it unedited does not
+    /// save it again (which would re-date it and push it to the server).
+    pub saved: Option<OutgoingMessage>,
 }
 
 impl ComposeState {
@@ -217,11 +220,12 @@ impl ComposeState {
             delivery: DeliveryState::Unknown,
             delivery_generation: 0,
             show_cc_bcc: false,
+            saved: None,
         }
     }
 
     pub fn from_message(message: OutgoingMessage, id: Option<OutboxId>) -> Self {
-        Self {
+        let mut state = Self {
             id,
             account_id: message.account_id,
             to: addresses_to_field(&message.to),
@@ -241,7 +245,23 @@ impl ComposeState {
             delivery: DeliveryState::Unknown,
             delivery_generation: 0,
             show_cc_bcc: false,
+            saved: None,
+        };
+        if state.id.is_some() {
+            // Compare later edits against the round-tripped form, so field
+            // formatting alone never counts as a change.
+            state.saved = state.outgoing().ok();
         }
+        state
+    }
+
+    /// Whether this is a reopened draft nobody has changed.
+    pub fn is_unchanged_draft(&self) -> bool {
+        self.id.is_some()
+            && self
+                .saved
+                .as_ref()
+                .is_some_and(|saved| self.outgoing().ok().as_ref() == Some(saved))
     }
 
     pub fn apply_field(&mut self, field: ComposeField, value: String) {
@@ -1072,6 +1092,27 @@ mod tests {
         compose.cc.clear();
         compose.show_cc_bcc = true;
         assert!(compose.shows_cc_bcc());
+    }
+
+    #[test]
+    fn reopened_draft_counts_as_unchanged_until_edited() {
+        let message = OutgoingMessage {
+            account_id: pige_core::account::AccountId("acc".into()),
+            to: vec![pige_core::mail::Address::new(
+                None,
+                "a@example.com".to_string(),
+            )],
+            subject: "Hello".into(),
+            body: "Hi there".into(),
+            ..Default::default()
+        };
+        let mut compose = ComposeState::from_message(message.clone(), Some(OutboxId("d1".into())));
+        assert!(compose.is_unchanged_draft());
+        compose.subject.push('!');
+        assert!(!compose.is_unchanged_draft());
+
+        // A reply or forward being started is not a saved draft.
+        assert!(!ComposeState::from_message(message, None).is_unchanged_draft());
     }
 
     #[test]

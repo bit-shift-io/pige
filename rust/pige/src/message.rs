@@ -75,6 +75,8 @@ pub enum Message {
     SelectFolder(FolderId),
     /// Expand or collapse one account's folder group.
     ToggleAccount(AccountId),
+    /// Fold or unfold an account's less-used folders.
+    ToggleMoreFolders(AccountId),
     LoadOlder,
     SyncNow,
     /// The desktop's periodic sync interval elapsed.

@@ -101,10 +101,20 @@ impl App {
                 self.drawer_open = false;
                 return snapshot_task(api::select_unified());
             }
-            Message::SelectFolder(folder) => return self.select_folder(folder),
+            Message::SelectFolder(folder) => {
+                // Picking a folder folds "More" again; the folder itself now
+                // counts as recent and stays listed above it.
+                self.more_open.clear();
+                return self.select_folder(folder);
+            }
             Message::ToggleAccount(account) => {
                 if !self.collapsed.remove(&account) {
                     self.collapsed.insert(account);
+                }
+            }
+            Message::ToggleMoreFolders(account) => {
+                if !self.more_open.remove(&account) {
+                    self.more_open.insert(account);
                 }
             }
             Message::LoadOlder => {
@@ -1515,7 +1525,7 @@ impl App {
             self.dismiss_compose();
             return Task::none();
         }
-        if compose.is_empty() {
+        if compose.is_empty() || compose.is_unchanged_draft() {
             self.dismiss_compose();
             return Task::none();
         }
@@ -2882,12 +2892,14 @@ mod tests {
                     name: "Inbox".into(),
                     kind: FolderKind::Inbox,
                     unread: 0,
+                    recent: true,
                 },
                 FolderSummary {
                     id: FolderId("junk".into()),
                     name: "Spam".into(),
                     kind: FolderKind::Junk,
                     unread: 0,
+                    recent: true,
                 },
             ],
         }];
@@ -2984,6 +2996,9 @@ mod tests {
         );
 
         // Closing keeps the surface up while the edit saves back to the draft.
+        if let Some(compose) = app.compose.as_mut() {
+            compose.subject.push_str(" (edited)");
+        }
         let task = app.update(Message::ComposeClose);
         assert!(app.compose.is_some(), "the save is in flight");
         assert!(
@@ -3000,6 +3015,18 @@ mod tests {
             app.snapshot.selected_conversation.is_none(),
             "closing a draft must return to the list, not the reader"
         );
+    }
+
+    #[test]
+    fn closing_an_unedited_draft_does_not_save_it_again() {
+        let mut app = App::for_test();
+        let _ = app.update(Message::ComposeLoaded(
+            ComposeOrigin::List,
+            Ok(draft_seed()),
+        ));
+        let task = app.update(Message::ComposeClose);
+        assert!(app.compose.is_none(), "an untouched draft just closes");
+        assert_eq!(task.units(), 0, "and nothing is saved");
     }
 
     #[test]

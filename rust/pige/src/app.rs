@@ -58,7 +58,10 @@ pub struct SectionView {
     pub account_id: AccountId,
     pub label: String,
     pub unread: u32,
+    /// Inbox and recently opened folders, always listed.
     pub folders: Vec<SectionFolder>,
+    /// The rest, listed under the account's folded "More" row.
+    pub more: Vec<SectionFolder>,
 }
 
 /// The shell's single brief-message channel. A generation guard means a late
@@ -118,6 +121,8 @@ pub struct App {
     pub selected_account: Option<AccountId>,
     /// Accounts whose folder groups are collapsed.
     pub collapsed: HashSet<AccountId>,
+    /// Accounts whose "More" folders are unfolded.
+    pub more_open: HashSet<AccountId>,
     pub(crate) search: String,
     /// Whether the search field is showing. Hidden by default so the list gets
     /// the vertical space; the app-bar search button opens it.
@@ -258,6 +263,7 @@ impl App {
                 drawer_open: false,
                 selected_account,
                 collapsed: HashSet::new(),
+                more_open: HashSet::new(),
                 search: String::new(),
                 search_open: false,
                 search_scope: SearchScope::AllAccounts,
@@ -307,6 +313,7 @@ impl App {
             drawer_open: false,
             selected_account: None,
             collapsed: HashSet::new(),
+            more_open: HashSet::new(),
             search: String::new(),
             search_open: false,
             search_scope: SearchScope::AllAccounts,
@@ -576,27 +583,36 @@ fn now_unix() -> i64 {
 }
 
 /// Resolve the navigation sections, hiding folders in collapsed accounts while
-/// keeping each account's roll-up visible.
+/// keeping each account's roll-up visible. Each account's folders split into
+/// the always-listed ones (Inbox, recently opened, and the selected folder) and
+/// the rest for its "More" row.
 pub fn sections(snapshot: &ModelSnapshot, collapsed: &HashSet<AccountId>) -> Vec<SectionView> {
     snapshot
         .sections
         .iter()
-        .map(|section| SectionView {
-            account_id: section.account_id.clone(),
-            label: section.label.clone(),
-            unread: section.unread,
-            folders: if collapsed.contains(&section.account_id) {
-                Vec::new()
-            } else {
-                section
-                    .folders
-                    .iter()
-                    .map(|folder| SectionFolder {
+        .map(|section| {
+            let mut folders = Vec::new();
+            let mut more = Vec::new();
+            if !collapsed.contains(&section.account_id) {
+                for folder in &section.folders {
+                    let item = SectionFolder {
                         id: folder.id.clone(),
                         view: folder_view(folder),
-                    })
-                    .collect()
-            },
+                    };
+                    if folder.recent || snapshot.selected_folder.as_ref() == Some(&folder.id) {
+                        folders.push(item);
+                    } else {
+                        more.push(item);
+                    }
+                }
+            }
+            SectionView {
+                account_id: section.account_id.clone(),
+                label: section.label.clone(),
+                unread: section.unread,
+                folders,
+                more,
+            }
         })
         .collect()
 }
@@ -611,6 +627,13 @@ fn folder_view(folder: &FolderSummary) -> FolderView {
             CoreFolderKind::Trash => FolderKind::Trash,
             CoreFolderKind::Archive => FolderKind::Archive,
             CoreFolderKind::Junk => FolderKind::Spam,
+            // Gmail's Starred and Important are ordinary folders to the core.
+            CoreFolderKind::Other if folder.name.eq_ignore_ascii_case("Starred") => {
+                FolderKind::Starred
+            }
+            CoreFolderKind::Other if folder.name.eq_ignore_ascii_case("Important") => {
+                FolderKind::Important
+            }
             CoreFolderKind::Other => FolderKind::Custom,
         },
         unread: folder.unread,
@@ -756,6 +779,7 @@ mod tests {
             name: name.into(),
             kind,
             unread,
+            recent: true,
         }
     }
 
@@ -815,6 +839,23 @@ mod tests {
         assert_eq!(views[1].label, "Work");
         assert_eq!(views[1].unread, 2);
         assert_eq!(views[1].folders.len(), 1);
+    }
+
+    #[test]
+    fn folders_not_recently_opened_go_under_more_unless_selected() {
+        let mut snapshot = two_accounts();
+        snapshot.sections[0].folders[1].recent = false;
+        snapshot.selected_folder = None;
+
+        let views = sections(&snapshot, &HashSet::new());
+        assert_eq!(views[0].folders.len(), 1);
+        assert_eq!(views[0].more.len(), 1);
+
+        // The open folder stays listed even when it is not recent.
+        snapshot.selected_folder = Some(snapshot.sections[0].folders[1].id.clone());
+        let views = sections(&snapshot, &HashSet::new());
+        assert_eq!(views[0].folders.len(), 2);
+        assert!(views[0].more.is_empty());
     }
 
     #[test]

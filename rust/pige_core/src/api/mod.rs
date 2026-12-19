@@ -468,6 +468,16 @@ impl AppState {
             folders.sort_by_cached_key(|folder| {
                 crate::mail::folder_order(&folder.name, folder.delimiter.as_deref(), folder.kind)
             });
+            let last_opened: HashMap<FolderId, i64> = self
+                .store
+                .folder_last_opened(&section.account.id)
+                .map(|rows| rows.into_iter().collect())
+                .unwrap_or_default();
+            let ids: Vec<(FolderId, FolderKind)> = folders
+                .iter()
+                .map(|folder| (folder.id.clone(), folder.kind))
+                .collect();
+            let recent = crate::mail::recent_folders(&ids, &last_opened, now_unix());
             for folder in folders {
                 section_unread += folder.unread;
                 if folder.kind == FolderKind::Inbox {
@@ -478,6 +488,7 @@ impl AppState {
                         &folder.name,
                         folder.delimiter.as_deref(),
                     ),
+                    recent: recent.contains(&folder.id),
                     id: folder.id,
                     kind: folder.kind,
                     unread: folder.unread,

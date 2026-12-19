@@ -14,6 +14,7 @@ mod v18;
 mod v19;
 mod v2;
 mod v20;
+mod v21;
 mod v3;
 mod v4;
 mod v5;
@@ -85,6 +86,7 @@ impl Store {
     /// must drain; v19 persists `Reply-To` so replies honour it; v20 copies the
     /// message date onto folder memberships (trigger-maintained) and indexes
     /// `(folder_id, date)` so the conversation list walks a folder newest-first.
+    /// v21 records when each folder was last opened (`folder_usage`).
     pub fn migrate(&self) -> Result<(), StoreError> {
         self.migrate_to(SCHEMA_VERSION)
     }
@@ -210,6 +212,10 @@ impl Store {
         if version < 20 && target >= 20 {
             v20::apply(&tx)?;
             version = 20;
+        }
+        if version < 21 && target >= 21 {
+            v21::apply(&tx)?;
+            version = 21;
         }
 
         // The rebuild must not leave a dangling reference behind; check before

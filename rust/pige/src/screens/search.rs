@@ -130,6 +130,7 @@ mod tests {
                     name: "INBOX".into(),
                     kind: FolderKind::Inbox,
                     unread: 0,
+                    recent: true,
                 }],
             }],
             ..ModelSnapshot::default()

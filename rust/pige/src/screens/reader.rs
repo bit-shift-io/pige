@@ -892,6 +892,7 @@ mod tests {
             name: name.into(),
             kind,
             unread: 0,
+            recent: true,
         };
         let mut folders = vec![
             folder("inbox", "Inbox", FolderKind::Inbox),

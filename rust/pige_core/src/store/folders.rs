@@ -20,6 +20,31 @@ impl Store {
         folders_on(&conn, account)
     }
 
+    /// Remember that `folder` was opened at Unix second `now`.
+    pub fn record_folder_open(&self, folder: &FolderId, now: i64) -> Result<(), StoreError> {
+        self.connection().execute(
+            "INSERT INTO folder_usage (folder_id, last_opened) VALUES (?1, ?2)
+             ON CONFLICT(folder_id) DO UPDATE SET last_opened = excluded.last_opened",
+            params![folder.0, now],
+        )?;
+        Ok(())
+    }
+
+    /// When each of `account`'s opened folders was last opened (Unix seconds).
+    pub fn folder_last_opened(
+        &self,
+        account: &AccountId,
+    ) -> Result<Vec<(FolderId, i64)>, StoreError> {
+        let conn = self.connection();
+        let mut statement = conn.prepare(
+            "SELECT u.folder_id, u.last_opened FROM folder_usage u
+             JOIN folders f ON f.id = u.folder_id WHERE f.account_id = ?1",
+        )?;
+        let rows =
+            statement.query_map([&account.0], |row| Ok((FolderId(row.get(0)?), row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Recompute a folder's cached `unread` rollup from its memberships. `total`
     /// is deliberately left as the value the provider last reported (server
     /// `exists`), because paging (`has_more`) compares it against the cached

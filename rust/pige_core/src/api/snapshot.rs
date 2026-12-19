@@ -69,6 +69,9 @@ pub struct FolderSummary {
     pub name: String,
     pub kind: FolderKind,
     pub unread: u32,
+    /// Shown above the account's folded "More" group: Inbox and the recently
+    /// opened folders (see [`crate::mail::recent_folders`]).
+    pub recent: bool,
 }
 
 /// One conversation row in the message list.
