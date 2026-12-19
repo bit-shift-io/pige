@@ -99,9 +99,9 @@ const MIN_FLING_SPEED: f32 = 100.0;
 const FLING_KEEP_PER_SECOND: f32 = 0.05;
 const FLING_STOP: f32 = 20.0;
 
-/// tan(20°): a drag whose sideways part stays under this share of its
+/// tan(10°): a drag whose sideways part stays under this share of its
 /// vertical part counts as a plain vertical scroll.
-const NEAR_VERTICAL: f32 = 0.36;
+const NEAR_VERTICAL: f32 = 0.176;
 
 /// How long a tracked finger may stay silent before it is presumed lifted.
 const STALE_FINGER: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -483,7 +483,7 @@ where
                         && !state.free_pan
                         && let Some(origin) = state.drag_origin
                     {
-                        // A drag within ~20° of vertical is a scroll: its
+                        // A drag within ~10° of vertical is a scroll: its
                         // sideways drift is ignored. Once it leaves that band
                         // it pans freely for the rest of the drag.
                         let moved = *position - origin;
