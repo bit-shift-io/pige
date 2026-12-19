@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- The mail glyph pige uses for notifications (Android drawable/ic_mail)
+     and for the Linux desktop entry, rendered by scripts/icons.sh in the
+     app icon's blue. The app icon (app_icon.svg) stays on the Android
+     launcher shortcut only; Android's own notification vector stays white
+     and lets the system tint it. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <path fill="#3F8CFF" d="M20,4H4C2.9,4 2.01,4.9 2.01,6L2,18c0,1.1 0.9,2 2,2h16c1.1,0 2,-0.9 2,-2V6C22,4.9 21.1,4 20,4zM20,8l-8,5L4,8V6l8,5l8,-5V8z"/>
+</svg>

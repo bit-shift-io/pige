@@ -28,5 +28,16 @@ render 96  "$ROOT/android/app/src/main/res/mipmap-xhdpi/ic_launcher.png"
 render 144 "$ROOT/android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png"
 render 192 "$ROOT/android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
 
-echo "Icons rendered from $(basename "$SVG"):"
+# The mail glyph for the Linux desktop entry (scripts/install-desktop.sh):
+# the same envelope the Android notifications use.
+MAIL="$ROOT/assets/mail_icon.svg"
+render_from() { # svg size out_path
+    inkscape "$1" --export-type=png \
+        --export-width="$2" --export-height="$2" \
+        --export-filename="$3" >/dev/null
+}
+render_from "$MAIL" 48  "$ROOT/assets/mail_icon_48.png"
+render_from "$MAIL" 256 "$ROOT/assets/mail_icon_256.png"
+
+echo "Icons rendered:"
 git -C "$ROOT" status --short assets android/app/src/main/res
