@@ -460,7 +460,15 @@ impl AppState {
         for section in view.sections {
             let mut section_unread = 0;
             let mut folder_summaries = Vec::with_capacity(section.folders.len());
-            for folder in section.folders {
+            let mut folders: Vec<_> = section
+                .folders
+                .into_iter()
+                .filter(|folder| !crate::mail::is_hidden_container(&folder.name))
+                .collect();
+            folders.sort_by_cached_key(|folder| {
+                crate::mail::folder_order(&folder.name, folder.delimiter.as_deref(), folder.kind)
+            });
+            for folder in folders {
                 section_unread += folder.unread;
                 if folder.kind == FolderKind::Inbox {
                     unified_inbox_unread += folder.unread;

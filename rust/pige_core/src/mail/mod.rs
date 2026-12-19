@@ -116,6 +116,39 @@ impl FolderKind {
     }
 }
 
+/// Gmail's top-level `[Gmail]` / `[Google Mail]` container: a `\NoSelect`
+/// parent for All Mail, Bin, Drafts and the rest that holds no mail itself, so
+/// navigation hides it.
+pub fn is_hidden_container(name: &str) -> bool {
+    ["[Gmail]", "[Google Mail]"]
+        .iter()
+        .any(|container| name.eq_ignore_ascii_case(container))
+}
+
+/// Sort key for a folder in navigation, following Gmail's default order:
+/// Inbox, Starred, Important, Sent, Drafts, All Mail (archive), Spam, Bin,
+/// then every other folder or label alphabetically by its display name. On
+/// other servers the same rule gives Inbox, Sent, Drafts, Archive, Junk,
+/// Trash, then the rest A–Z.
+pub fn folder_order(name: &str, delimiter: Option<&str>, kind: FolderKind) -> (u8, String) {
+    let display = folder_display_name(name, delimiter);
+    let in_gmail_container = ["[Gmail]", "[Google Mail]"].iter().any(|container| {
+        name.len() > container.len() && name[..container.len()].eq_ignore_ascii_case(container)
+    });
+    let rank = match kind {
+        FolderKind::Inbox => 0,
+        FolderKind::Sent => 3,
+        FolderKind::Drafts => 4,
+        FolderKind::Archive => 5,
+        FolderKind::Junk => 6,
+        FolderKind::Trash => 7,
+        FolderKind::Other if in_gmail_container && display.eq_ignore_ascii_case("Starred") => 1,
+        FolderKind::Other if in_gmail_container && display.eq_ignore_ascii_case("Important") => 2,
+        FolderKind::Other => 8,
+    };
+    (rank, display.to_lowercase())
+}
+
 /// The name to show for a server folder. The server name stays the folder's
 /// identity; this only tidies presentation:
 /// - Gmail's `[Gmail]/` (or `[Google Mail]/`) container prefix is dropped, so
@@ -168,7 +201,49 @@ pub struct Folder {
 
 #[cfg(test)]
 mod folder_name_tests {
-    use super::folder_display_name;
+    use super::{FolderKind, folder_display_name, folder_order, is_hidden_container};
+
+    #[test]
+    fn gmail_folders_sort_like_gmail_and_hide_the_container() {
+        let folders = [
+            ("[Gmail]/Bin", FolderKind::Trash),
+            ("Store", FolderKind::Other),
+            ("[Gmail]/Spam", FolderKind::Junk),
+            ("[Gmail]/All Mail", FolderKind::Archive),
+            ("[Gmail]/Drafts", FolderKind::Drafts),
+            ("[Gmail]/Sent Mail", FolderKind::Sent),
+            ("[Gmail]/Important", FolderKind::Other),
+            ("Apple", FolderKind::Other),
+            ("[Gmail]/Starred", FolderKind::Other),
+            ("INBOX", FolderKind::Inbox),
+        ];
+        let mut sorted: Vec<_> = folders
+            .iter()
+            .map(|(name, kind)| (folder_order(name, Some("/"), *kind), *name))
+            .collect();
+        sorted.sort();
+        let names: Vec<&str> = sorted.into_iter().map(|(_, name)| name).collect();
+        assert_eq!(
+            names,
+            [
+                "INBOX",
+                "[Gmail]/Starred",
+                "[Gmail]/Important",
+                "[Gmail]/Sent Mail",
+                "[Gmail]/Drafts",
+                "[Gmail]/All Mail",
+                "[Gmail]/Spam",
+                "[Gmail]/Bin",
+                "Apple",
+                "Store",
+            ]
+        );
+        assert!(is_hidden_container("[Gmail]"));
+        assert!(is_hidden_container("[Google Mail]"));
+        assert!(!is_hidden_container("[Gmail]/Starred"));
+        // A user's own "Important" folder is just a folder.
+        assert_eq!(folder_order("Important", Some("/"), FolderKind::Other).0, 8);
+    }
 
     #[test]
     fn gmail_container_prefix_is_hidden() {
