@@ -159,6 +159,8 @@ pub fn render_page(body: &str) -> String {
          line-height:1.45;overflow-wrap:anywhere}}\
          img{{max-width:100%}}\
          table{{max-width:100%}}\
+         td:not(#pige-reader),th:not(#pige-reader){{float:none!important;display:table-cell!important}}\
+         div[style*=\"display:table\"]:not(#pige-reader),div[style*=\"display: table\"]:not(#pige-reader){{display:block!important}}\
          blockquote{{margin:0 0 0 8px;padding-left:12px;border-left:3px solid #dadce0;color:#5f6368}}\
          pre{{white-space:pre-wrap}}\
          </style></head><body>{body}</body></html>"

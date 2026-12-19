@@ -92,13 +92,26 @@ pub fn html_page<'a>(
 /// Largest pinch zoom, in logical points per CSS pixel.
 const MAX_ZOOM: f32 = 3.0;
 
+/// The zoom a double tap toggles to, on top of fit-to-width.
+const DOUBLE_TAP_ZOOM: f32 = 2.0;
+
+/// Longest gap, and furthest distance, between the taps of a double tap.
+const DOUBLE_TAP_WINDOW: std::time::Duration = std::time::Duration::from_millis(350);
+const DOUBLE_TAP_SLOP: f32 = 40.0;
+
 #[derive(Debug, Default)]
 struct State {
     /// The page this zoom belongs to; a new page starts at fit-to-width.
     page: Option<pige_render::PageId>,
     pressed_at: Option<Point>,
-    /// Fingers on the page, in content coordinates.
+    /// Fingers on the page, at their own reported window positions. The
+    /// cursor cannot stand in for them: touch events arrive in batches that
+    /// all share the last finger's cursor, so two fingers would look like one.
+    /// Distances and sideways moves are the same in window and page terms
+    /// (the reader only scrolls vertically).
     fingers: Vec<(touch::Finger, Point)>,
+    /// The last single tap, for double-tap zoom.
+    last_tap: Option<(std::time::Instant, Point)>,
     pinch: Option<Pinch>,
     /// Zoom on top of fit-to-width; 1.0 shows the whole page width.
     user_zoom: f32,
@@ -165,7 +178,7 @@ impl HtmlPage<'_> {
     }
 
     /// Zoom to `user_zoom`, keeping the page point under `anchor` in place
-    /// horizontally.
+    /// horizontally (only `anchor.x` is used, so a window position will do).
     fn zoom_to(&self, state: &mut State, bounds: Rectangle, user_zoom: f32, anchor: Point) {
         let (page_x, _) = self.page_point(state, bounds, anchor);
         let fit = self.fit(bounds.width).max(f32::EPSILON);
@@ -268,10 +281,6 @@ where
     ) {
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
-        // Touch events carry window coordinates; the cursor, which follows
-        // the finger being reported, is already in this widget's (scrolled)
-        // coordinates.
-        let local = |position: Point| cursor.position().unwrap_or(position);
         match event {
             Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
@@ -309,11 +318,12 @@ where
                 }
             }
             Event::Touch(touch::Event::FingerPressed { id, position }) => {
-                let position = local(*position);
-                if !bounds.contains(position) {
+                // A first finger must land on the page; a second one joins it
+                // wherever it lands.
+                if state.fingers.is_empty() && cursor.position_over(bounds).is_none() {
                     return;
                 }
-                state.finger(*id, position);
+                state.finger(*id, *position);
                 if state.fingers.len() >= 2 {
                     // A second finger starts a pinch, never a tap.
                     state.pressed_at = None;
@@ -321,31 +331,29 @@ where
                         distance: distance.max(1.0),
                         zoom: state.user_zoom(),
                     });
+                    log::info!("html page: pinch started at zoom {:.2}", state.user_zoom());
                     shell.capture_event();
                 } else {
-                    state.pressed_at = Some(position);
+                    state.pressed_at = Some(*position);
                 }
             }
             Event::Touch(touch::Event::FingerMoved { id, position }) => {
-                if !state.fingers.iter().any(|(finger, _)| finger == id) {
-                    return;
-                }
-                let position = local(*position);
-                let previous = state
+                let Some(previous) = state
                     .fingers
                     .iter()
                     .find(|(finger, _)| finger == id)
-                    .map(|(_, point)| *point);
-                state.finger(*id, position);
+                    .map(|(_, point)| *point)
+                else {
+                    return;
+                };
+                state.finger(*id, *position);
                 if let (Some(pinch), Some((distance, centre))) = (state.pinch, state.spread()) {
                     let zoom = pinch.zoom * distance / pinch.distance;
                     self.zoom_to(state, bounds, zoom, centre);
                     shell.invalidate_layout();
                     shell.request_redraw();
                     shell.capture_event();
-                } else if let Some(previous) = previous
-                    && self.max_pan(state, bounds) > 0.0
-                {
+                } else if self.max_pan(state, bounds) > 0.0 {
                     // One finger on a zoomed page pans sideways; the reader's
                     // scrollable still takes the vertical part.
                     let dx = position.x - previous.x;
@@ -354,20 +362,48 @@ where
                 }
             }
             Event::Touch(touch::Event::FingerLifted { id, position }) => {
-                let position = local(*position);
+                if !state.fingers.iter().any(|(finger, _)| finger == id) {
+                    return;
+                }
                 let was_pinch = state.pinch.is_some();
                 state.fingers.retain(|(finger, _)| finger != id);
-                if state.fingers.len() < 2 {
-                    state.pinch = None;
+                if state.fingers.len() < 2 && state.pinch.take().is_some() {
+                    log::info!("html page: pinch ended at zoom {:.2}", state.user_zoom());
                 }
                 let start = state.pressed_at.take();
                 if was_pinch {
                     shell.capture_event();
-                } else if let Some(start) = start
-                    && bounds.contains(position)
-                    && start.distance(position) <= TAP_SLOP
-                {
-                    let (x, y) = self.page_point(state, bounds, position);
+                    return;
+                }
+                let Some(start) = start else {
+                    return;
+                };
+                if start.distance(*position) > TAP_SLOP {
+                    return;
+                }
+                let now = std::time::Instant::now();
+                let double = state.last_tap.take().is_some_and(|(at, point)| {
+                    now.duration_since(at) <= DOUBLE_TAP_WINDOW
+                        && point.distance(*position) <= DOUBLE_TAP_SLOP
+                });
+                if double {
+                    let target = if state.user_zoom() > 1.05 {
+                        1.0
+                    } else {
+                        DOUBLE_TAP_ZOOM
+                    };
+                    self.zoom_to(state, bounds, target, *position);
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                    shell.capture_event();
+                    return;
+                }
+                state.last_tap = Some((now, *position));
+                // Links are hit-tested in page coordinates, which need the
+                // scrolled (cursor) position rather than the window one.
+                let local = cursor.position().unwrap_or(*position);
+                if bounds.contains(local) {
+                    let (x, y) = self.page_point(state, bounds, local);
                     shell.publish((self.on_tap)(self.page.id, x, y));
                 }
             }

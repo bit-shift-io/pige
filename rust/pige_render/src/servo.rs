@@ -95,8 +95,10 @@ impl HtmlRenderer for ServoClient {
                 // Unknown state: kill it; the next request starts a new one.
                 *slot = None;
                 log::warn!("servo helper: {message}; restarting it on the next render");
-                Err(RenderError::Failed(format!("Servo helper failed: {message}")))
-            },
+                Err(RenderError::Failed(format!(
+                    "Servo helper failed: {message}"
+                )))
+            }
         }
     }
 }
@@ -153,7 +155,11 @@ impl Helper {
         let header = format!(
             "{{\"width\":{},\"scale\":{},\"max_height\":{}}}",
             request.width,
-            if request.scale.is_finite() { request.scale } else { 1.0 },
+            if request.scale.is_finite() {
+                request.scale
+            } else {
+                1.0
+            },
             request.max_height
         );
         let broken = |error: io::Error| HelperError::Broken(error.to_string());
@@ -171,10 +177,10 @@ impl Helper {
             Ok(Err(error)) => return Err(HelperError::Broken(error.to_string())),
             Err(RecvTimeoutError::Timeout) => {
                 return Err(HelperError::Broken("timed out".into()));
-            },
+            }
             Err(RecvTimeoutError::Disconnected) => {
                 return Err(HelperError::Broken("the helper exited".into()));
-            },
+            }
         };
         self.fresh = false;
         decode(response)
@@ -188,7 +194,9 @@ fn find_helper() -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     let file_name = format!("{HELPER_NAME}{}", std::env::consts::EXE_SUFFIX);
-    if let Some(dir) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from))
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(PathBuf::from))
     {
         let candidate = dir.join(&file_name);
         if candidate.is_file() {
@@ -212,7 +220,10 @@ fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
     input.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len);
     if len > MAX_FRAME {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "response frame too large"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "response frame too large",
+        ));
     }
     let mut frame = vec![0u8; len as usize];
     input.read_exact(&mut frame)?;
@@ -254,7 +265,11 @@ fn decode(response: Response) -> Result<RenderedPage, HelperError> {
         .unwrap_or_default()
         .iter()
         .filter_map(|link| {
-            let num = |key: &str| link.get(key).and_then(json::Value::as_f64).map(|n| n as f32);
+            let num = |key: &str| {
+                link.get(key)
+                    .and_then(json::Value::as_f64)
+                    .map(|n| n as f32)
+            };
             Some(LinkArea {
                 x: num("x")?,
                 y: num("y")?,
@@ -273,7 +288,10 @@ fn decode(response: Response) -> Result<RenderedPage, HelperError> {
         pixel_height,
         rgba: response.rgba,
         links,
-        truncated: json.get("truncated").and_then(json::Value::as_bool).unwrap_or(false),
+        truncated: json
+            .get("truncated")
+            .and_then(json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -414,7 +432,7 @@ mod json {
                     Some(b'}') => {
                         self.pos += 1;
                         return Ok(Value::Object(fields));
-                    },
+                    }
                     _ => return Err(Error),
                 }
             }
@@ -436,7 +454,7 @@ mod json {
                     Some(b']') => {
                         self.pos += 1;
                         return Ok(Value::Array(items));
-                    },
+                    }
                     _ => return Err(Error),
                 }
             }
@@ -501,12 +519,12 @@ mod json {
                                     code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                                 }
                                 char::from_u32(code).unwrap_or('\u{FFFD}')
-                            },
+                            }
                             _ => return Err(Error),
                         };
                         let mut buf = [0u8; 4];
                         out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    },
+                    }
                     _ => out.push(byte),
                 }
             }
@@ -542,7 +560,10 @@ mod tests {
         // SAFETY: test-only; no other test in this crate reads this variable.
         unsafe { std::env::set_var(HELPER_ENV, "/nonexistent/pige-servo-helper") };
         let error = Helper::spawn().err().expect("no helper");
-        assert!(error.to_string().contains("Servo helper not installed"), "{error}");
+        assert!(
+            error.to_string().contains("Servo helper not installed"),
+            "{error}"
+        );
         unsafe { std::env::remove_var(HELPER_ENV) };
     }
 }

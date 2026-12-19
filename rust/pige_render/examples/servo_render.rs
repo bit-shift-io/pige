@@ -41,7 +41,9 @@ td {{ padding: 12px; vertical-align: top; }}
 }
 
 fn main() {
-    let out = std::env::args().nth(1).unwrap_or_else(|| "servo_render.png".into());
+    let out = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "servo_render.png".into());
     let html = match std::env::args().nth(2) {
         Some(path) => std::fs::read_to_string(path).expect("read html"),
         None => html(),
@@ -68,8 +70,11 @@ fn main() {
                 );
             }
             let file = std::fs::File::create(&out).expect("create png");
-            let mut encoder =
-                png::Encoder::new(std::io::BufWriter::new(file), page.pixel_width, page.pixel_height);
+            let mut encoder = png::Encoder::new(
+                std::io::BufWriter::new(file),
+                page.pixel_width,
+                page.pixel_height,
+            );
             encoder.set_color(png::ColorType::Rgba);
             encoder.set_depth(png::BitDepth::Eight);
             encoder

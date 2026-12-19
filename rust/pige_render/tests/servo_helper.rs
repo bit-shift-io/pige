@@ -28,10 +28,25 @@ fn renders_through_helper() {
         assert_eq!(page.engine, Engine::Servo);
         assert_eq!((page.css_width, page.pixel_width), (400, 800));
         // Content is ~300px + a paragraph; the blocked script did not run.
-        assert!((330..1000).contains(&page.css_height), "height {}", page.css_height);
-        assert_eq!(page.rgba.len(), (page.pixel_width * page.pixel_height * 4) as usize);
-        let boxes: Vec<_> = page.links.iter().filter(|l| l.href == "https://example.com/wrap").collect();
-        assert!(boxes.len() >= 2, "wrapped link should have several boxes: {:?}", page.links);
+        assert!(
+            (330..1000).contains(&page.css_height),
+            "height {}",
+            page.css_height
+        );
+        assert_eq!(
+            page.rgba.len(),
+            (page.pixel_width * page.pixel_height * 4) as usize
+        );
+        let boxes: Vec<_> = page
+            .links
+            .iter()
+            .filter(|l| l.href == "https://example.com/wrap")
+            .collect();
+        assert!(
+            boxes.len() >= 2,
+            "wrapped link should have several boxes: {:?}",
+            page.links
+        );
         assert!(boxes.iter().all(|l| l.y > 300.0));
         let first = boxes[0];
         assert_eq!(

@@ -569,9 +569,9 @@ fn rendered_page_bar<'a>(
     let mut bar = row![].spacing(palette.space.sm).align_y(Alignment::Center);
     if outcome.remote_images > 0 && !outcome.remote_loaded {
         let note = if pige_core::api::render::remote_images_supported() {
-            format!("{} remote images blocked", outcome.remote_images)
+            format!("{} images hidden", outcome.remote_images)
         } else {
-            format!("{} remote images not loaded", outcome.remote_images)
+            format!("{} images not loaded", outcome.remote_images)
         };
         bar = bar.push(components::styled_text(
             note,
@@ -587,8 +587,9 @@ fn rendered_page_bar<'a>(
         }
     }
     bar = bar.push(space::horizontal());
+    // Short labels: the note and both chips must fit across a phone.
     bar = bar.push(components::chip(
-        "Simplified view",
+        "Simplified",
         false,
         Message::HtmlToggleSimplified(latest.id.clone()),
     ));

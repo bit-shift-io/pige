@@ -229,9 +229,13 @@ mod tests {
             scale: 2.0,
             max_height: 1_000_000,
         };
-        let (height, cut) = clamp_height(request.max_height, request.width, request.scale, 50_000.0);
+        let (height, cut) =
+            clamp_height(request.max_height, request.width, request.scale, 50_000.0);
         assert!(cut);
         assert!(u64::from(height) * 2 * 2000 <= MAX_PIXELS);
-        assert_eq!(clamp_height(request.max_height, request.width, request.scale, 300.4), (301, false));
+        assert_eq!(
+            clamp_height(request.max_height, request.width, request.scale, 300.4),
+            (301, false)
+        );
     }
 }
