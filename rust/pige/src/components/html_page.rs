@@ -99,6 +99,10 @@ const MIN_FLING_SPEED: f32 = 100.0;
 const FLING_KEEP_PER_SECOND: f32 = 0.05;
 const FLING_STOP: f32 = 20.0;
 
+/// tan(20°): a drag whose sideways part stays under this share of its
+/// vertical part counts as a plain vertical scroll.
+const NEAR_VERTICAL: f32 = 0.36;
+
 /// How long a tracked finger may stay silent before it is presumed lifted.
 const STALE_FINGER: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -127,6 +131,9 @@ struct State {
     drag_origin: Option<Point>,
     /// Whether the finger has moved past [`TAP_SLOP`]: a drag, not a tap.
     dragging: bool,
+    /// Whether this drag has left the near-vertical band and pans sideways
+    /// too. Until then small sideways drift is ignored.
+    free_pan: bool,
     /// Smoothed sideways finger speed (points per second) and when it last
     /// moved, for the fling after lifting.
     pan_velocity: f32,
@@ -427,6 +434,7 @@ where
                     state.last_pan = None;
                     state.drag_origin = Some(*position);
                     state.dragging = false;
+                    state.free_pan = false;
                 }
             }
             Event::Touch(touch::Event::FingerMoved { id, position }) => {
@@ -448,6 +456,7 @@ where
                         state.last_pan = None;
                         state.drag_origin = Some(*position);
                         state.dragging = false;
+                        state.free_pan = false;
                         log::info!("html page: finger {id:?} joined mid-drag");
                     }
                     return;
@@ -470,7 +479,17 @@ where
                         let moved = *position - origin;
                         state.dragging = moved.x.hypot(moved.y) > TAP_SLOP;
                     }
-                    if state.dragging {
+                    if state.dragging
+                        && !state.free_pan
+                        && let Some(origin) = state.drag_origin
+                    {
+                        // A drag within ~20° of vertical is a scroll: its
+                        // sideways drift is ignored. Once it leaves that band
+                        // it pans freely for the rest of the drag.
+                        let moved = *position - origin;
+                        state.free_pan = moved.x.abs() > moved.y.abs() * NEAR_VERTICAL;
+                    }
+                    if state.dragging && state.free_pan {
                         let dx = position.x - previous.x;
                         state.pan_x = (state.pan_x - dx).clamp(0.0, self.max_pan(state, bounds));
                         let now = std::time::Instant::now();
