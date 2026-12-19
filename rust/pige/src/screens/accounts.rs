@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 
-use iced::widget::{button, column, container, row, space, stack};
+use iced::widget::{column, container, row, space, stack};
 use iced::{Alignment, Element, Fill};
 use pige_core::account::{
     ACCOUNT_COLORS, Account, AccountId, NO_ACCOUNT_COLOR, Security,
@@ -529,7 +529,6 @@ impl AccountsState {
 
 /// The full-window account screen.
 pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
-    let palette = theme::active();
     let leading = Some(components::icon_button(
         icons::ARROW_BACK,
         "Back",
@@ -565,12 +564,26 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
             .available_providers
             .iter()
             .any(|provider| provider == pige_core::providers::PROTON_PROVIDER);
-        form_view(form, google_available, proton_available)
+        components::scroller(form_view(form, google_available, proton_available))
+    } else if app.snapshot.accounts.is_empty() {
+        // The empty state fills the page, so it sits outside the scroller.
+        column![
+            components::empty_state(
+                "No accounts yet",
+                "Add your first mailbox to start syncing mail.",
+            ),
+            container(add_account_button())
+                .padding(theme::active().space.xl)
+                .center_x(Fill),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     } else {
-        list_view(app)
+        components::scroller(list_view(app))
     };
 
-    page = page.push(components::scroller(body));
+    page = page.push(body);
 
     let page: Element<'a, Message> = page.into();
 
@@ -583,28 +596,15 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
                 .find(|account| &account.id == id)
                 .map(|account| account.label.clone())
                 .unwrap_or_else(|| "this account".to_string());
-            let body = styled(
-                format!(
+            let dialog = components::confirm(
+                "Remove account",
+                &format!(
                     "Remove {label}? Its stored password and cached mail will be deleted. This cannot be undone."
                 ),
-                TextRole::BodyMedium,
-                palette.on_surface_variant,
-            );
-            let dialog = components::dialog(
-                "Remove account",
-                body.into(),
-                vec![
-                    components::button(
-                        "Cancel",
-                        ButtonVariant::Text,
-                        Message::AccountRemoveCancelled,
-                    ),
-                    components::button(
-                        "Remove",
-                        ButtonVariant::Danger,
-                        Message::AccountRemoveConfirmed(id.clone()),
-                    ),
-                ],
+                "Remove",
+                true,
+                Message::AccountRemoveConfirmed(id.clone()),
+                Message::AccountRemoveCancelled,
             );
             stack![page, dialog].into()
         }
@@ -614,19 +614,6 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
 
 fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
     let palette = theme::active();
-    if app.snapshot.accounts.is_empty() {
-        return column![
-            components::empty_state(
-                "No accounts yet",
-                "Add your first mailbox to start syncing mail.",
-            ),
-            add_account_button(),
-        ]
-        .spacing(palette.space.lg)
-        .align_x(Alignment::Center)
-        .width(Fill)
-        .into();
-    }
     let google_available = app
         .snapshot
         .available_providers
@@ -776,26 +763,16 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
             ));
         }
 
-        list = list.push(
-            container(
-                column![
-                    header,
-                    label_row,
-                    color_picker(account),
-                    google_actions,
-                    manage_row,
-                ]
-                .spacing(palette.space.sm),
-            )
-            .width(Fill)
-            .padding(palette.space.lg)
-            .style(move |_| container::Style {
-                background: Some(palette.surface_container.into()),
-                text_color: Some(palette.on_surface),
-                border: iced::border::rounded(palette.radius.md),
-                ..Default::default()
-            }),
-        );
+        list = list.push(components::card(
+            column![
+                header,
+                label_row,
+                color_picker(account),
+                google_actions,
+                manage_row,
+            ]
+            .spacing(palette.space.sm),
+        ));
     }
     list = list.push(add_account_button());
     container(list)
@@ -810,91 +787,36 @@ fn add_account_button<'a>() -> Element<'a, Message> {
     components::button("Add account", ButtonVariant::Outlined, Message::AccountNew)
 }
 
-/// The "no colour" choice: an empty outlined swatch, checked when the account
-/// has no accent colour.
-fn no_color_swatch<'a>(account: &'a AccountSummary) -> Element<'a, Message> {
-    let palette = theme::active();
-    let selected = account.color == NO_ACCOUNT_COLOR;
-    let size = palette.metrics.icon_size + palette.space.xs;
-    let mark: Element<'a, Message> = if selected {
-        iced::widget::text(icons::glyph(icons::CHECK))
-            .font(icons::FONT)
-            .size(palette.metrics.small_icon_size)
-            .color(palette.on_surface_variant)
-            .into()
-    } else {
-        space().into()
-    };
-    let swatch = container(mark)
-        .width(size)
-        .height(size)
-        .center_x(size)
-        .center_y(size)
-        .style(move |_| container::Style {
-            border: iced::Border {
-                color: palette.outline,
-                width: 1.5,
-                radius: (size / 2.0).into(),
-            },
-            ..Default::default()
-        });
-    iced::widget::tooltip(
-        button(swatch)
-            .padding(0)
-            .style(|_, _| button::Style {
-                background: None,
-                ..Default::default()
-            })
-            .on_press(Message::SetAccountColor(
-                account.id.clone(),
-                NO_ACCOUNT_COLOR.to_string(),
-            )),
-        "No colour",
-        iced::widget::tooltip::Position::Top,
-    )
-    .into()
-}
+/// Hover names for [`ACCOUNT_COLORS`], in the same order.
+const ACCOUNT_COLOR_NAMES: [&str; 8] = [
+    "Teal",
+    "Indigo",
+    "Purple",
+    "Pink",
+    "Deep orange",
+    "Amber",
+    "Green",
+    "Blue grey",
+];
 
 /// A row of palette swatches. The check mark marks the account's current
 /// colour; picking another one persists through the API immediately.
 fn color_picker<'a>(account: &'a AccountSummary) -> Element<'a, Message> {
     let palette = theme::active();
     let mut swatches = row![].spacing(palette.space.sm).align_y(Alignment::Center);
-    swatches = swatches.push(no_color_swatch(account));
-    for hex in ACCOUNT_COLORS {
-        let selected = account.color == *hex;
-        let color = theme::parse_hex_color(hex).unwrap_or(palette.primary);
-        let mark: Element<'a, Message> = if selected {
-            iced::widget::text(icons::glyph(icons::CHECK))
-                .font(icons::FONT)
-                .size(palette.metrics.small_icon_size)
-                .color(palette.on_color(color))
-                .into()
-        } else {
-            space().into()
-        };
-        let swatch = container(mark)
-            .width(palette.metrics.icon_size + palette.space.xs)
-            .height(palette.metrics.icon_size + palette.space.xs)
-            .center_x(palette.metrics.icon_size + palette.space.xs)
-            .center_y(palette.metrics.icon_size + palette.space.xs)
-            .style(move |_| container::Style {
-                background: Some(color.into()),
-                border: iced::border::rounded((palette.metrics.icon_size + palette.space.xs) / 2.0),
-                ..Default::default()
-            });
-        swatches = swatches.push(
-            button(swatch)
-                .padding(0)
-                .style(|_, _| button::Style {
-                    background: None,
-                    ..Default::default()
-                })
-                .on_press(Message::SetAccountColor(
-                    account.id.clone(),
-                    (*hex).to_string(),
-                )),
-        );
+    swatches = swatches.push(components::swatch(
+        None,
+        account.color == NO_ACCOUNT_COLOR,
+        "No colour",
+        Message::SetAccountColor(account.id.clone(), NO_ACCOUNT_COLOR.to_string()),
+    ));
+    for (hex, name) in ACCOUNT_COLORS.iter().zip(ACCOUNT_COLOR_NAMES) {
+        swatches = swatches.push(components::swatch(
+            Some(theme::parse_hex_color(hex).unwrap_or(palette.primary)),
+            account.color == *hex,
+            name,
+            Message::SetAccountColor(account.id.clone(), (*hex).to_string()),
+        ));
     }
 
     // Swatches wrap onto a second line on narrow screens instead of clipping.

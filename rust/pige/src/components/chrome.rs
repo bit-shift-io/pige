@@ -1,6 +1,6 @@
 //! Screen chrome: app bars, section headers, empty states and snackbars.
 
-use iced::widget::{column, container, row, space, text};
+use iced::widget::{column, container, row, space};
 use iced::{Alignment, Element, Fill};
 
 use crate::Message;
@@ -93,18 +93,15 @@ pub fn empty_state<'a>(title: &str, body: &str) -> Element<'a, Message> {
 
     container(
         column![
-            text(icons::glyph(icons::MAIL))
-                .font(icons::FONT)
-                .size(palette.metrics.empty_icon_size)
-                .color(palette.outline),
+            crate::components::icon(
+                icons::MAIL,
+                palette.metrics.empty_icon_size,
+                palette.outline
+            ),
             styled_text(title.to_string(), title_style, palette.on_surface)
                 .width(Fill)
                 .align_x(Alignment::Center),
-            text(body.to_string())
-                .size(body_style.size)
-                .line_height(body_style.line_height())
-                .font(body_style.font)
-                .color(palette.on_surface_variant)
+            styled_text(body.to_string(), body_style, palette.on_surface_variant)
                 .width(Fill)
                 .align_x(Alignment::Center),
         ]

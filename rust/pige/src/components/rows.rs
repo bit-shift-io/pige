@@ -185,12 +185,11 @@ fn list_row_on<'a>(item: ListRow, on_press: Message, surface: RowSurface) -> Ele
     .spacing(palette.space.xs)
     .width(Fill);
     if item.has_attachment {
-        subject_row = subject_row.push(
-            iced::widget::text(icons::glyph(icons::ATTACH_FILE))
-                .font(icons::FONT)
-                .size(palette.metrics.small_icon_size)
-                .color(secondary),
-        );
+        subject_row = subject_row.push(crate::components::icon(
+            icons::ATTACH_FILE,
+            palette.metrics.small_icon_size,
+            secondary,
+        ));
     }
     if indicators_width > 0.0 {
         subject_row = subject_row.push(space().width(indicators_width));
@@ -301,10 +300,7 @@ pub fn folder_row<'a>(
     };
 
     let mut content = row![
-        iced::widget::text(icons::glyph(folder.kind.glyph()))
-            .font(icons::FONT)
-            .size(palette.metrics.nav_icon_size)
-            .color(color),
+        crate::components::icon(folder.kind.glyph(), palette.metrics.nav_icon_size, color),
         styled_text(folder.name, label_style, color).width(Fill),
     ]
     .spacing(palette.space.md)
@@ -346,16 +342,15 @@ pub fn section_header<'a>(
     if unread > 0 {
         content = content.push(badge(unread, palette));
     }
-    content = content.push(
-        iced::widget::text(icons::glyph(if collapsed {
+    content = content.push(crate::components::icon(
+        if collapsed {
             icons::EXPAND_MORE
         } else {
             icons::EXPAND_LESS
-        }))
-        .font(icons::FONT)
-        .size(palette.metrics.nav_icon_size)
-        .color(palette.on_surface_variant),
-    );
+        },
+        palette.metrics.nav_icon_size,
+        palette.on_surface_variant,
+    ));
 
     button(
         container(content)

@@ -5,7 +5,7 @@ use iced::{Color, Element, Fill};
 
 use crate::Message;
 use crate::components::styled_text;
-use crate::icons;
+
 use crate::theme::{self, Palette, TextRole};
 
 /// The emphasis of an action button.
@@ -153,13 +153,10 @@ pub fn button_maybe<'a>(
 /// A square icon button with a tooltip and touch-sized hit area.
 pub fn icon_button<'a>(glyph: char, tooltip: &str, on_press: Message) -> Element<'a, Message> {
     let palette = theme::active();
-    let glyph = glyph.to_string();
     let tooltip = tooltip.to_string();
 
-    let content = iced::widget::text(glyph)
-        .font(icons::FONT)
-        .size(palette.metrics.icon_size)
-        .color(palette.on_surface_variant);
+    let content =
+        crate::components::icon(glyph, palette.metrics.icon_size, palette.on_surface_variant);
 
     let button = widget_button(container(content).center(Fill))
         .width(palette.metrics.touch_target)
@@ -190,23 +187,7 @@ pub fn icon_button<'a>(glyph: char, tooltip: &str, on_press: Message) -> Element
         })
         .on_press(on_press);
 
-    let tooltip_style = palette.role(TextRole::LabelSmall);
-    let tip = container(styled_text(
-        tooltip,
-        tooltip_style,
-        palette.on_inverse_surface,
-    ))
-    .padding([palette.space.xs, palette.space.sm])
-    .style(move |_| container::Style {
-        background: Some(palette.inverse_surface.into()),
-        text_color: Some(palette.on_inverse_surface),
-        border: iced::border::rounded(palette.radius.xs),
-        ..Default::default()
-    });
-
-    iced::widget::tooltip(button, tip, tooltip::Position::Bottom)
-        .gap(palette.space.xs)
-        .into()
+    crate::components::tooltip(button, &tooltip, tooltip::Position::Bottom)
 }
 
 /// A circular floating action button for compact layouts: filled primary
@@ -219,13 +200,9 @@ pub fn floating_action_button<'a>(
 ) -> Element<'a, Message> {
     let palette = theme::active();
     let size = palette.metrics.touch_target + palette.space.sm;
-    let glyph = glyph.to_string();
     let tooltip = tooltip.to_string();
 
-    let content = iced::widget::text(glyph)
-        .font(icons::FONT)
-        .size(palette.metrics.icon_size)
-        .color(palette.on_primary);
+    let content = crate::components::icon(glyph, palette.metrics.icon_size, palette.on_primary);
 
     let button = widget_button(container(content).center(Fill))
         .width(size)
@@ -248,22 +225,7 @@ pub fn floating_action_button<'a>(
         })
         .on_press(on_press);
 
-    let tip = container(styled_text(
-        tooltip,
-        palette.role(TextRole::LabelSmall),
-        palette.on_inverse_surface,
-    ))
-    .padding([palette.space.xs, palette.space.sm])
-    .style(move |_| container::Style {
-        background: Some(palette.inverse_surface.into()),
-        text_color: Some(palette.on_inverse_surface),
-        border: iced::border::rounded(palette.radius.xs),
-        ..Default::default()
-    });
-
-    iced::widget::tooltip(button, tip, tooltip::Position::Top)
-        .gap(palette.space.xs)
-        .into()
+    crate::components::tooltip(button, &tooltip, tooltip::Position::Top)
 }
 
 /// The height of a standard action button.

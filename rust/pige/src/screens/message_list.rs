@@ -72,7 +72,14 @@ pub fn list_pane<'a>(
     }
 
     if search::is_active(app) {
-        pane = pane.push(components::scroller(search::results(app)));
+        // The empty state fills the pane itself; only real rows scroll.
+        pane = pane.push(match search::results(app) {
+            Some(rows) => components::scroller(rows),
+            None => components::empty_state(
+                "No results",
+                "Try a different word, or widen the search scope.",
+            ),
+        });
     } else if drafts_selected(app) {
         let drafts = selected_drafts(app);
         if drafts.is_empty() {

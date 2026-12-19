@@ -66,10 +66,7 @@ pub fn dialog_sized<'a>(
         .height(Fill)
         .padding(palette.space.xl)
         .center(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(palette.scrim.into()),
-            ..Default::default()
-        })
+        .style(crate::components::scrim_style())
         .into()
 }
 

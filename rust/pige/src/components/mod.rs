@@ -44,7 +44,7 @@ pub use spinner::{spinner, toolbar_spinner};
 
 pub use avatar::avatar;
 pub use buttons::{ButtonVariant, button, button_maybe, floating_action_button, icon_button};
-pub use chips::{attachment_chip, chip, format_size};
+pub use chips::{attachment_chip, chip, format_size, swatch};
 pub use chrome::{app_bar, app_bar_actions, empty_state, toast};
 pub use dialog::{dialog, dialog_sized};
 pub use fields::{compose_line, line_input, password_field, search_field, text_area, text_field};
@@ -76,12 +76,13 @@ pub fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message
         .into()
 }
 
-/// A hairline horizontal separator for plain message rows.
+/// A hairline horizontal separator: between plain message rows, menu groups,
+/// compose lines, and rules in simplified mail.
 pub fn horizontal_divider<'a>() -> Element<'a, Message> {
     let palette = theme::active();
     container(space())
         .width(iced::Fill)
-        .height(1.0)
+        .height(palette.metrics.border_width)
         .style(move |_| container::Style {
             background: Some(palette.outline_variant.into()),
             ..Default::default()
@@ -101,10 +102,8 @@ pub fn action_card<'a>(
     let title_style = palette.role(TextRole::TitleSmall);
     let subtitle_style = palette.role(TextRole::BodySmall);
 
-    let leading = text(icons::glyph(icon))
-        .font(icons::FONT)
-        .size(palette.metrics.icon_size)
-        .color(palette.on_surface_variant);
+    let leading =
+        crate::components::icon(icon, palette.metrics.icon_size, palette.on_surface_variant);
 
     let labels = column![
         styled_text(title.to_string(), title_style, palette.on_surface),
@@ -155,11 +154,7 @@ pub fn confirm<'a>(
 ) -> iced::Element<'a, Message> {
     let palette = theme::active();
     let body_style = palette.role(TextRole::BodyMedium);
-    let body_widget = text(body.to_string())
-        .size(body_style.size)
-        .line_height(body_style.line_height())
-        .font(body_style.font)
-        .color(palette.on_surface_variant);
+    let body_widget = styled_text(body.to_string(), body_style, palette.on_surface_variant);
     let variant = if destructive {
         ButtonVariant::Danger
     } else {
@@ -188,6 +183,40 @@ pub fn scroller<'a>(content: impl Into<iced::Element<'a, Message>>) -> iced::Ele
         .direction(theme::vertical_scrollbar(theme::scrollbars_visible()))
         .style(theme::active().scrollable())
         .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y))
+        .into()
+}
+
+/// A glyph from the icon font, at a size and colour. Every icon in the app is
+/// drawn through this.
+pub fn icon<'a>(glyph: char, size: f32, color: Color) -> iced::widget::Text<'a> {
+    text(icons::glyph(glyph))
+        .font(icons::FONT)
+        .size(size)
+        .color(color)
+}
+
+/// A hover label for `content`: a small inverse-surface card, shared by icon
+/// buttons, the compose button, attachment chips and colour swatches.
+pub fn tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: &str,
+    position: iced::widget::tooltip::Position,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let tip = container(styled_text(
+        label.to_string(),
+        palette.role(TextRole::LabelSmall),
+        palette.on_inverse_surface,
+    ))
+    .padding([palette.space.xs, palette.space.sm])
+    .style(move |_| container::Style {
+        background: Some(palette.inverse_surface.into()),
+        text_color: Some(palette.on_inverse_surface),
+        border: iced::border::rounded(palette.radius.xs),
+        ..Default::default()
+    });
+    iced::widget::tooltip(content, tip, position)
+        .gap(palette.space.xs)
         .into()
 }
 

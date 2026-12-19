@@ -181,19 +181,13 @@ impl App {
         let reader = crate::screens::reader::reader_pane(self, self.reader_pane_width(breakpoint));
         let mut column = iced::widget::column![reader].width(Fill).height(Fill);
         if !self.compose_collapsed {
-            let hairline = container(space())
-                .width(Fill)
-                .height(palette.metrics.border_width.max(1.0))
-                .style(move |_| iced::widget::container::Style {
-                    background: Some(palette.outline_variant.into()),
-                    ..Default::default()
-                });
+            let hairline = components::horizontal_divider();
             // A taller transparent hit area around the hairline keeps the
             // divider grabbable without pixel-hunting.
             let strip = MouseArea::new(
                 container(hairline)
                     .width(Fill)
-                    .height(8.0)
+                    .height(palette.space.sm)
                     .align_y(Alignment::Center),
             )
             .on_press(Message::ComposeDividerGrabbed)

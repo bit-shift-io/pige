@@ -7,7 +7,7 @@
 use iced::advanced::{
     Clipboard, Layout, Renderer as _, Shell, Widget, layout, mouse, renderer, widget::Tree,
 };
-use iced::widget::{column, container, text, text_editor, text_input};
+use iced::widget::{column, container, text_editor, text_input};
 use iced::{Alignment, Element, Event, Fill, Length, Rectangle, Size, Vector};
 
 use crate::Message;
@@ -76,13 +76,7 @@ pub fn compose_line<'a>(
     if let Some(trailing) = trailing {
         line = line.push(trailing);
     }
-    let hairline = container(iced::widget::space())
-        .width(Fill)
-        .height(palette.metrics.border_width)
-        .style(move |_| container::Style {
-            background: Some(palette.outline_variant.into()),
-            ..Default::default()
-        });
+    let hairline = crate::components::horizontal_divider();
     column![
         container(line)
             .width(Fill)
@@ -176,10 +170,11 @@ pub fn search_field<'a>(
 
     container(
         iced::widget::row![
-            text(icons::glyph(icons::SEARCH))
-                .font(icons::FONT)
-                .size(palette.metrics.small_icon_size)
-                .color(palette.on_surface_variant),
+            crate::components::icon(
+                icons::SEARCH,
+                palette.metrics.small_icon_size,
+                palette.on_surface_variant
+            ),
             input,
         ]
         .spacing(palette.space.sm)

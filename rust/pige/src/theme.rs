@@ -131,6 +131,8 @@ pub struct Metrics {
     pub touch_target: f32,
     pub icon_size: f32,
     pub small_icon_size: f32,
+    /// Diameter of a round colour choice (account colours).
+    pub swatch_size: f32,
     pub nav_icon_size: f32,
     pub chip_height: f32,
     pub toast_max_width: f32,
@@ -414,6 +416,7 @@ const METRICS: Metrics = Metrics {
     touch_target: 48.0,
     icon_size: 24.0,
     small_icon_size: 16.0,
+    swatch_size: 28.0,
     nav_icon_size: 20.0,
     chip_height: 32.0,
     toast_max_width: 480.0,

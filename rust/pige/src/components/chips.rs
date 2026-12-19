@@ -1,6 +1,6 @@
 //! Choice chips and attachment chips.
 
-use iced::widget::{button, container, row, text};
+use iced::widget::{button, container, row};
 use iced::{Alignment, Color, Element};
 
 use crate::Message;
@@ -15,12 +15,11 @@ pub fn chip<'a>(label: &str, selected: bool, on_press: Message) -> Element<'a, M
 
     let mut content = row![].spacing(palette.space.xs).align_y(Alignment::Center);
     if selected {
-        content = content.push(
-            text(icons::glyph(icons::CHECK))
-                .font(icons::FONT)
-                .size(palette.metrics.small_icon_size)
-                .color(palette.on_secondary_container),
-        );
+        content = content.push(crate::components::icon(
+            icons::CHECK,
+            palette.metrics.small_icon_size,
+            palette.on_secondary_container,
+        ));
     }
     content = content.push(styled_text(
         label.to_string(),
@@ -83,10 +82,11 @@ pub fn attachment_chip<'a>(
     let name_style = palette.role(TextRole::LabelLarge);
     let size_style = palette.role(TextRole::LabelMedium);
     let content = row![
-        text(icons::glyph(icons::ATTACH_FILE))
-            .font(icons::FONT)
-            .size(palette.metrics.small_icon_size)
-            .color(palette.primary),
+        crate::components::icon(
+            icons::ATTACH_FILE,
+            palette.metrics.small_icon_size,
+            palette.primary
+        ),
         styled_text(name.to_string(), name_style, palette.on_surface),
         styled_text(format_size(size), size_style, palette.on_surface_variant),
     ]
@@ -102,10 +102,11 @@ pub fn attachment_chip<'a>(
     .style(attachment_chip_style(palette))
     .on_press(on_press);
 
-    let save_glyph = text(icons::glyph(icons::SAVE_AS))
-        .font(icons::FONT)
-        .size(palette.metrics.small_icon_size)
-        .color(palette.on_surface_variant);
+    let save_glyph = crate::components::icon(
+        icons::SAVE_AS,
+        palette.metrics.small_icon_size,
+        palette.on_surface_variant,
+    );
     let save = button(
         container(save_glyph)
             .padding([0.0, palette.space.sm])
@@ -115,23 +116,9 @@ pub fn attachment_chip<'a>(
     .style(attachment_chip_style(palette))
     .on_press(on_save);
 
-    let tip = container(styled_text(
-        "Save…",
-        palette.role(TextRole::LabelSmall),
-        palette.on_inverse_surface,
-    ))
-    .padding([palette.space.xs, palette.space.sm])
-    .style(move |_| container::Style {
-        background: Some(palette.inverse_surface.into()),
-        text_color: Some(palette.on_inverse_surface),
-        border: iced::border::rounded(palette.radius.xs),
-        ..Default::default()
-    });
-
     row![
         open,
-        iced::widget::tooltip(save, tip, iced::widget::tooltip::Position::Top)
-            .gap(palette.space.xs)
+        crate::components::tooltip(save, "Save…", iced::widget::tooltip::Position::Top),
     ]
     .spacing(palette.space.xs)
     .align_y(Alignment::Center)
@@ -158,6 +145,61 @@ fn attachment_chip_style(
             ..Default::default()
         }
     }
+}
+
+/// A round colour choice: filled with `color`, or for `None` an empty outlined
+/// circle ("no colour"). A check mark shows the selected one.
+pub fn swatch<'a>(
+    color: Option<Color>,
+    selected: bool,
+    label: &str,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let size = palette.metrics.swatch_size;
+    let mark: Element<'a, Message> = if selected {
+        let ink = color.map_or(palette.on_surface_variant, |color| palette.on_color(color));
+        crate::components::icon(icons::CHECK, palette.metrics.small_icon_size, ink).into()
+    } else {
+        iced::widget::space().into()
+    };
+    let circle = container(mark)
+        .center(size)
+        .style(move |_| container::Style {
+            background: color.map(Into::into),
+            border: iced::Border {
+                color: if color.is_some() {
+                    Color::TRANSPARENT
+                } else {
+                    palette.outline
+                },
+                width: if color.is_some() {
+                    0.0
+                } else {
+                    palette.metrics.focus_width
+                },
+                radius: (size / 2.0).into(),
+            },
+            ..Default::default()
+        });
+    let choice = button(circle)
+        .padding(0)
+        .style(move |_, status| button::Style {
+            // The shared state layer, as a ring-free tint over the swatch.
+            background: matches!(status, button::Status::Hovered | button::Status::Pressed).then(
+                || {
+                    Color {
+                        a: palette.states.hover,
+                        ..palette.on_surface
+                    }
+                    .into()
+                },
+            ),
+            border: iced::border::rounded(size / 2.0),
+            ..Default::default()
+        })
+        .on_press(on_press);
+    crate::components::tooltip(choice, label, iced::widget::tooltip::Position::Top)
 }
 
 /// Formats a byte count for an attachment chip.

@@ -79,7 +79,7 @@ fn render_block<'a>(
                 .into()
         }
         Block::Pre(content) => pre(content),
-        Block::Rule => rule(),
+        Block::Rule => crate::components::horizontal_divider(),
         Block::Table(rows) => table(rows, base_color, on_link),
         Block::Image { src, alt } => image_block(src, alt),
     }
@@ -220,18 +220,6 @@ fn pre<'a>(content: &'a str) -> Element<'a, Message> {
         ..Default::default()
     })
     .into()
-}
-
-fn rule<'a>() -> Element<'a, Message> {
-    let palette = theme::active();
-    container(space())
-        .width(Fill)
-        .height(palette.metrics.border_width)
-        .style(move |_| container::Style {
-            background: Some(palette.outline_variant.into()),
-            ..Default::default()
-        })
-        .into()
 }
 
 fn table<'a>(

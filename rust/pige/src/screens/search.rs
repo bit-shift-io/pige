@@ -88,14 +88,11 @@ pub fn scope_chip<'a>(app: &'a App) -> Element<'a, Message> {
     components::chip(&label, true, Message::SearchScopeChanged(next))
 }
 
-/// The result rows, or the no-results state. The caller owns the scrollable so
-/// this stays cheap to compose.
-pub fn results<'a>(app: &'a App) -> Element<'a, Message> {
+/// The result rows, or `None` when there are none (the caller shows the empty
+/// state outside its scroller, since that state fills the pane).
+pub fn results<'a>(app: &'a App) -> Option<Element<'a, Message>> {
     if app.search_results.is_empty() {
-        return components::empty_state(
-            "No results",
-            "Try a different word, or widen the search scope.",
-        );
+        return None;
     }
 
     let mut rows = column![].spacing(0).width(Fill);
@@ -105,7 +102,7 @@ pub fn results<'a>(app: &'a App) -> Element<'a, Message> {
             Message::OpenConversation(hit.thread_id.clone()),
         ));
     }
-    rows.into()
+    Some(rows.into())
 }
 
 #[cfg(test)]

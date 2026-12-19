@@ -5,12 +5,11 @@
 //! [`menu_overlay`] adds the click-blocking scrim and the corner anchoring the
 //! app bars use.
 
-use iced::widget::{MouseArea, button, column, container, row, space, stack, text};
+use iced::widget::{MouseArea, button, column, container, row, space, stack};
 use iced::{Alignment, Element, Fill, Padding};
 
 use crate::Message;
 use crate::components::styled_text;
-use crate::icons;
 use crate::theme::{self, TextRole};
 
 /// One entry in a dropdown menu. `Message` is a large value type, so an action
@@ -150,7 +149,7 @@ fn row_for<'a>(item: MenuItem) -> Element<'a, Message> {
             label,
             message,
         } => action_row(icon, &label, message),
-        MenuItem::Divider => divider(),
+        MenuItem::Divider => crate::components::horizontal_divider(),
     }
 }
 
@@ -160,10 +159,11 @@ fn action_row<'a>(icon: char, label: &str, on_press: Message) -> Element<'a, Mes
     let label_style = palette.role(TextRole::BodyMedium);
 
     let content = row![
-        text(icons::glyph(icon))
-            .font(icons::FONT)
-            .size(palette.metrics.nav_icon_size)
-            .color(palette.on_surface_variant),
+        crate::components::icon(
+            icon,
+            palette.metrics.nav_icon_size,
+            palette.on_surface_variant
+        ),
         styled_text(label.to_string(), label_style, palette.on_surface).width(Fill),
     ]
     .spacing(palette.space.md)
@@ -194,19 +194,6 @@ fn action_row<'a>(icon: char, label: &str, on_press: Message) -> Element<'a, Mes
     .into()
 }
 
-/// A 1-point full-width separator.
-fn divider<'a>() -> Element<'a, Message> {
-    let palette = theme::active();
-    container(space())
-        .width(Fill)
-        .height(palette.metrics.border_width)
-        .style(move |_| container::Style {
-            background: Some(palette.outline_variant.into()),
-            ..Default::default()
-        })
-        .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,7 +212,7 @@ mod tests {
             None,
         ))
         .expect("headless wgpu adapter");
-        let mut element = action_row(icons::MORE_VERT, "Move to", Message::Noop);
+        let mut element = action_row(crate::icons::MORE_VERT, "Move to", Message::Noop);
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
             &mut tree,

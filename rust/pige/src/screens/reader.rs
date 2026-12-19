@@ -401,19 +401,13 @@ pub fn move_picker_modal<'a>(app: &'a App) -> Element<'a, Message> {
 
 /// The permanent-delete confirmation dialog.
 pub fn delete_confirm_modal<'a>() -> Element<'a, Message> {
-    let palette = theme::active();
-    let body = components::styled_text(
-        "This permanently deletes the conversation and cannot be undone.".to_string(),
-        palette.role(TextRole::BodyMedium),
-        palette.on_surface_variant,
-    );
-    components::dialog(
+    components::confirm(
         "Delete permanently?",
-        body.into(),
-        vec![
-            components::button("Cancel", ButtonVariant::Text, Message::CancelDeleteConfirm),
-            components::button("Delete", ButtonVariant::Danger, Message::ConfirmDelete),
-        ],
+        "This permanently deletes the conversation and cannot be undone.",
+        "Delete",
+        true,
+        Message::ConfirmDelete,
+        Message::CancelDeleteConfirm,
     )
 }
 
