@@ -253,6 +253,7 @@ async fn live_proton_read_and_sync() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 20,
+                secondary_folder_secs: None,
             },
             &ctx,
         )

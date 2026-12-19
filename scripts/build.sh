@@ -76,10 +76,12 @@ export CC_aarch64_linux_android="$CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER"
 export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
 # Retain compatibility with Android devices using 16 KiB pages.
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+# Override with PIGE_FEATURES=... to build a different set.
+FEATURES="${PIGE_FEATURES:-provider-google,provider-proton,html-blitz,remote-images}"
 FLAGS=()
 if [[ "$MODE" == release ]]; then FLAGS+=(--release); TASK=assembleRelease; else TASK=assembleDebug; fi
 cargo build --locked --manifest-path "$ROOT/rust/Cargo.toml" -p pige --lib \
-    --target aarch64-linux-android --features provider-google,provider-proton "${FLAGS[@]}"
+    --target aarch64-linux-android --features "$FEATURES" "${FLAGS[@]}"
 mkdir -p "$ROOT/android/app/src/main/jniLibs/arm64-v8a"
 cp "$ROOT/rust/target/aarch64-linux-android/$MODE/libpige.so" \
     "$ROOT/android/app/src/main/jniLibs/arm64-v8a/"

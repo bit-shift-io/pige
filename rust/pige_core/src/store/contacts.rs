@@ -235,6 +235,32 @@ impl Store {
         Ok(emails)
     }
 
+    /// Distinct cached contacts per source for one account, counted in SQL so
+    /// a snapshot never loads every cached address just to size a source.
+    /// Sources with no cached address are absent from the map.
+    pub fn contact_counts(
+        &self,
+        account: &AccountId,
+    ) -> Result<std::collections::HashMap<ContactSourceId, u64>, StoreError> {
+        let conn = self.connection();
+        let mut statement = conn.prepare_cached(
+            "SELECT source_id, COUNT(DISTINCT remote_contact_id)
+             FROM contact_emails
+             WHERE account_id = ?1
+             GROUP BY source_id",
+        )?;
+        let mut rows = statement.query([&account.0])?;
+        let mut counts = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let count: i64 = row.get(1)?;
+            counts.insert(
+                ContactSourceId::from(row.get::<_, String>(0)?),
+                u64::try_from(count).unwrap_or(0),
+            );
+        }
+        Ok(counts)
+    }
+
     /// Durable synchronization state for one source. An unknown source is
     /// enabled with no snapshot, so a first sync can start immediately.
     pub fn contact_source_state(

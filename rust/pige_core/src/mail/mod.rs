@@ -15,7 +15,8 @@ use uuid::Uuid;
 pub use address::{Address, sender_display};
 pub use attachment::{
     AttachmentDisposition, AttachmentError, AttachmentPart, MAX_ATTACHMENT_BYTES, attachment_bytes,
-    cache_attachment, check_attachment_size, extract_attachments, safe_attachment_filename,
+    cache_attachment, check_attachment_size, entity_bytes, extract_attachments,
+    safe_attachment_filename,
 };
 pub use message::{Conversation, Flags, MessageHeader, StoredMessage};
 pub use parse::{
@@ -115,6 +116,41 @@ impl FolderKind {
     }
 }
 
+/// The name to show for a server folder. The server name stays the folder's
+/// identity; this only tidies presentation:
+/// - Gmail's `[Gmail]/` (or `[Google Mail]/`) container prefix is dropped, so
+///   `[Gmail]/Sent Mail` shows as `Sent Mail`.
+/// - `INBOX` shows as `Inbox`, and a folder nested under it (Dovecot/Courier
+///   style `INBOX.Work`) shows without the `INBOX` prefix.
+pub fn folder_display_name(name: &str, delimiter: Option<&str>) -> String {
+    let delimiters: Vec<&str> = match delimiter {
+        Some(delimiter) if !delimiter.is_empty() => vec![delimiter],
+        _ => vec!["/", "."],
+    };
+    for container in ["[Gmail]", "[Google Mail]"] {
+        for delimiter in &delimiters {
+            let prefix = format!("{container}{delimiter}");
+            if let Some(rest) = name.strip_prefix(&prefix)
+                && !rest.is_empty()
+            {
+                return rest.to_string();
+            }
+        }
+    }
+    if name.eq_ignore_ascii_case("INBOX") {
+        return "Inbox".to_string();
+    }
+    for delimiter in &delimiters {
+        if name.len() > 5 + delimiter.len()
+            && name[..5].eq_ignore_ascii_case("INBOX")
+            && name[5..].starts_with(delimiter)
+        {
+            return name[5 + delimiter.len()..].to_string();
+        }
+    }
+    name.to_string()
+}
+
 /// Remote folder plus its cached sync state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
@@ -128,4 +164,31 @@ pub struct Folder {
     pub total: u32,
     pub uidvalidity: Option<u32>,
     pub uidnext: Option<u32>,
+}
+
+#[cfg(test)]
+mod folder_name_tests {
+    use super::folder_display_name;
+
+    #[test]
+    fn gmail_container_prefix_is_hidden() {
+        assert_eq!(
+            folder_display_name("[Gmail]/Sent Mail", Some("/")),
+            "Sent Mail"
+        );
+        assert_eq!(folder_display_name("[Gmail]/All Mail", None), "All Mail");
+        assert_eq!(folder_display_name("[Google Mail]/Bin", Some("/")), "Bin");
+        assert_eq!(folder_display_name("[Gmail]", Some("/")), "[Gmail]");
+    }
+
+    #[test]
+    fn inbox_and_inbox_children_are_tidied() {
+        assert_eq!(folder_display_name("INBOX", Some("/")), "Inbox");
+        assert_eq!(folder_display_name("INBOX.Work", Some(".")), "Work");
+        assert_eq!(folder_display_name("INBOXES", Some(".")), "INBOXES");
+        assert_eq!(
+            folder_display_name("Receipts/2026", Some("/")),
+            "Receipts/2026"
+        );
+    }
 }

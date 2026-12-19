@@ -19,6 +19,7 @@ import androidx.work.WorkerParameters
 /// thread.
 class SyncWorker(context: Context, params: WorkerParameters) : Worker(context, params) {
     override fun doWork(): Result {
+        Log.i("pige", "SyncWorker run $id (attempt $runAttemptCount)")
         return try {
             System.loadLibrary("pige")
             PigeBridge.installForWorker(applicationContext)

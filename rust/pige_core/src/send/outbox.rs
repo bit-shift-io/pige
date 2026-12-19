@@ -1281,6 +1281,21 @@ impl MailTransport for UnavailableImap {
         Err(imap_unavailable())
     }
 
+    async fn fetch_structure(
+        &mut self,
+        _uid: Uid,
+    ) -> Result<Option<crate::transport::MessageStructure>, TransportError> {
+        Err(imap_unavailable())
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        _uid: Uid,
+        _sections: &[String],
+    ) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+        Err(imap_unavailable())
+    }
+
     async fn fetch_flags(&mut self, _uids: &[Uid]) -> Result<Vec<(Uid, Flags)>, TransportError> {
         Err(imap_unavailable())
     }

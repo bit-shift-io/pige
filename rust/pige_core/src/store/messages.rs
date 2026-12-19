@@ -35,7 +35,8 @@ fn columns() -> String {
      (SELECT mc.folder_id FROM message_collections mc WHERE mc.message_id = m.id \
       ORDER BY mc.folder_id LIMIT 1), \
      (SELECT rm.remote_id FROM remote_messages rm WHERE rm.message_id = m.id \
-      AND rm.backend_key = '{IMAP_SMTP_BACKEND_KEY}' ORDER BY rm.remote_id LIMIT 1)"
+      AND rm.backend_key = '{IMAP_SMTP_BACKEND_KEY}' ORDER BY rm.remote_id LIMIT 1), \
+     m.reply_to_json"
     )
 }
 
@@ -45,18 +46,53 @@ pub struct PrefetchCandidate {
     pub account_id: AccountId,
     pub folder_id: FolderId,
     pub message_id: MessageId,
-    pub uid: Uid,
-    pub uidvalidity: u32,
+    /// The provider's identity for the message (IMAP coordinates, a Gmail
+    /// id, a Proton id); the body fetch names it, and it must still match
+    /// when the body is cached.
+    pub remote: crate::providers::RemoteMessageId,
 }
 
 impl Store {
-    /// Unread conversations first, then recent ones, bounded per account.
+    /// Uncached messages of Inbox conversations, newest first, bounded per
+    /// account: the mail the user is about to read.
     pub fn prefetch_candidates(
         &self,
         max_bytes: u32,
         per_account: u32,
     ) -> Result<Vec<PrefetchCandidate>, StoreError> {
         prefetch_candidates_on(&self.connection(), max_bytes, per_account)
+    }
+
+    /// A one-line breakdown of Inbox messages by body cache state, for the
+    /// prefetch log: why messages are or are not candidates.
+    pub fn prefetch_stats(&self) -> Result<String, StoreError> {
+        let conn = self.connection();
+        let row = conn.query_row(
+            "SELECT COUNT(*),
+                    SUM(EXISTS (SELECT 1 FROM bodies b WHERE b.message_id = m.id)),
+                    SUM(m.body_state = 'none'),
+                    SUM(m.body_state NOT IN ('headers', 'none')),
+                    SUM(NOT EXISTS (SELECT 1 FROM remote_messages rm WHERE rm.message_id = m.id)),
+                    SUM(m.size > 10485760)
+             FROM messages m
+             JOIN message_collections mc ON mc.message_id = m.id
+             JOIN folders f ON f.id = mc.folder_id AND f.kind = 'inbox'",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<i64>>(1)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    row.get::<_, Option<i64>>(5)?.unwrap_or(0),
+                ))
+            },
+        )?;
+        Ok(format!(
+            "inbox {} messages: {} cached, {} unreadable, {} other state, {} without remote id, {} over 10 MiB",
+            row.0, row.1, row.2, row.3, row.4, row.5
+        ))
     }
 
     /// Insert or update one content row. When [`StoredMessage::folder_id`] is
@@ -170,8 +206,33 @@ impl Store {
         if let Some(thread) = thread {
             recompute_thread_on(&tx, &ThreadId(thread))?;
         }
+        // Keep the drawer's unread badges in step with a read/unread change
+        // instead of waiting for the next sync to recompute them.
+        recompute_unread_for_message_on(&tx, id)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Every unread message in a folder, newest first. Used by "Mark all read".
+    pub fn unread_messages_in_folder(
+        &self,
+        folder: &FolderId,
+    ) -> Result<Vec<StoredMessage>, StoreError> {
+        let conn = self.connection();
+        let sql = format!(
+            "SELECT {} FROM messages m
+             JOIN message_collections mc ON mc.message_id = m.id AND mc.folder_id = ?1
+             WHERE (m.flags & 1) = 0
+             ORDER BY m.date DESC, m.rowid DESC",
+            columns()
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params![folder.0])?;
+        let mut messages = Vec::new();
+        while let Some(row) = rows.next()? {
+            messages.push(message_from_row(row)?);
+        }
+        Ok(messages)
     }
 
     /// Remove cached content by local id, recomputing the threads they belonged
@@ -338,6 +399,7 @@ pub(crate) fn upsert_message_on(
     let from_json = encode_json(&message.header.from)?;
     let to_json = encode_json(&message.header.to)?;
     let cc_json = encode_json(&message.header.cc)?;
+    let reply_to_json = encode_json(&message.header.reply_to)?;
 
     // A header refresh may move a message to a different thread. Remember the
     // old thread so its aggregates are recomputed too.
@@ -352,8 +414,9 @@ pub(crate) fn upsert_message_on(
     conn.execute(
         "INSERT INTO messages (
              id, account_id, message_id, in_reply_to, references_json, thread_id, subject,
-             from_json, to_json, cc_json, date, size, flags, snippet, has_attachments
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             from_json, to_json, cc_json, date, size, flags, snippet, has_attachments,
+             reply_to_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(id) DO UPDATE SET
              account_id = excluded.account_id,
              message_id = excluded.message_id,
@@ -368,7 +431,8 @@ pub(crate) fn upsert_message_on(
              size = excluded.size,
              flags = excluded.flags,
              snippet = excluded.snippet,
-             has_attachments = excluded.has_attachments",
+             has_attachments = excluded.has_attachments,
+             reply_to_json = excluded.reply_to_json",
         params![
             message.id.0,
             message.account_id.0,
@@ -385,6 +449,7 @@ pub(crate) fn upsert_message_on(
             message.flags.to_bits(),
             message.snippet,
             message.has_attachments,
+            reply_to_json,
         ],
     )?;
 
@@ -491,6 +556,23 @@ pub(crate) fn merge_threads_on(
     Ok(())
 }
 
+/// Recompute the cached unread rollup of every folder holding `id`.
+pub(crate) fn recompute_unread_for_message_on(
+    conn: &Connection,
+    id: &MessageId,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE folders SET unread = (
+             SELECT COUNT(*) FROM message_collections mc
+             JOIN messages m ON m.id = mc.message_id
+             WHERE mc.folder_id = folders.id AND (m.flags & 1) = 0
+         )
+         WHERE id IN (SELECT folder_id FROM message_collections WHERE message_id = ?1)",
+        [&id.0],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn messages_on(
     conn: &Connection,
     folder: &FolderId,
@@ -590,119 +672,53 @@ fn prefetch_candidates_on(
     max_bytes: u32,
     per_account: u32,
 ) -> Result<Vec<PrefetchCandidate>, StoreError> {
-    struct RowData {
-        account: AccountId,
-        folder: FolderId,
-        message: MessageId,
-        thread: ThreadId,
-        date: i64,
-        seen: bool,
-        size: i64,
-        fetchable: bool,
-        coords: Option<ImapCoords>,
-    }
-
+    // Every uncached message of a conversation that has an Inbox member, in
+    // any folder (a thread's own replies live in Sent), newest first: opening
+    // a thread shows all of it, not only its newest message.
     let mut stmt = conn.prepare(
-        "SELECT m.id, m.account_id, mc.folder_id, rm.remote_id, m.thread_id, m.date,
-                (m.flags & 1) = 0, m.size, m.body_state = 'headers'
-                    AND NOT EXISTS (SELECT 1 FROM bodies b WHERE b.message_id = m.id)
+        "SELECT m.id, m.account_id,
+                (SELECT mc.folder_id FROM message_collections mc
+                 WHERE mc.message_id = m.id ORDER BY mc.folder_id LIMIT 1),
+                (SELECT rm.remote_id FROM remote_messages rm
+                 WHERE rm.account_id = m.account_id AND rm.message_id = m.id
+                 ORDER BY rm.backend_key, rm.remote_id LIMIT 1)
          FROM messages m
-         JOIN message_collections mc ON mc.message_id = m.id
-         JOIN folders f ON f.id = mc.folder_id AND f.kind = 'inbox'
-         LEFT JOIN remote_messages rm ON rm.message_id = m.id
-         ORDER BY m.account_id, m.thread_id, m.date DESC, m.rowid DESC",
+         WHERE m.body_state = 'headers'
+           AND m.size <= ?1
+           AND NOT EXISTS (SELECT 1 FROM bodies b WHERE b.message_id = m.id)
+           AND m.thread_id IN (
+               SELECT t.thread_id FROM messages t
+               JOIN message_collections tc ON tc.message_id = t.id
+               JOIN folders f ON f.id = tc.folder_id AND f.kind = 'inbox')
+         ORDER BY m.date DESC, m.rowid DESC",
     )?;
-    let rows = stmt.query_map([], |row| {
-        let remote: Option<String> = row.get(3)?;
-        Ok(RowData {
-            message: MessageId(row.get(0)?),
-            account: AccountId(row.get(1)?),
-            folder: FolderId(row.get(2)?),
-            coords: remote
-                .as_deref()
-                .and_then(|raw| ImapCoords::decode(&RemoteMessageId::new(raw))),
-            thread: ThreadId(row.get(4)?),
-            date: row.get(5)?,
-            seen: !row.get::<_, bool>(6)?,
-            size: row.get(7)?,
-            fetchable: row.get(8)?,
-        })
+    let rows = stmt.query_map([i64::from(max_bytes)], |row| {
+        Ok((
+            MessageId(row.get(0)?),
+            AccountId(row.get(1)?),
+            row.get::<_, Option<String>>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
     })?;
-    let mut data = Vec::new();
-    for row in rows {
-        data.push(row?);
-    }
-
-    // Newest message per (account, thread), plus whether the thread has unread.
-    let mut threads: Vec<(AccountId, bool, usize)> = Vec::new();
-    let mut index: std::collections::HashMap<(String, String), usize> =
-        std::collections::HashMap::new();
-    for (position, row) in data.iter().enumerate() {
-        let key = (row.account.0.clone(), row.thread.0.clone());
-        match index.get(&key) {
-            Some(&slot) => {
-                if !row.seen {
-                    threads[slot].1 = true;
-                }
-            }
-            None => {
-                index.insert(key, threads.len());
-                threads.push((row.account.clone(), !row.seen, position));
-            }
-        }
-    }
-
-    #[derive(Debug)]
-    struct Candidate {
-        unread: bool,
-        date: i64,
-        uid: u32,
-        account: AccountId,
-        candidate: PrefetchCandidate,
-    }
-    let mut candidates: Vec<Candidate> = Vec::new();
-    for (account, unread, newest) in threads {
-        let row = &data[newest];
-        let Some(coords) = &row.coords else { continue };
-        if !row.fetchable || row.size > i64::from(max_bytes) {
-            continue;
-        }
-        // Only the newest message of a thread is a candidate.
-        candidates.push(Candidate {
-            unread,
-            date: row.date,
-            uid: coords.uid.0,
-            account: account.clone(),
-            candidate: PrefetchCandidate {
-                account_id: account,
-                folder_id: row.folder.clone(),
-                message_id: row.message.clone(),
-                uid: coords.uid,
-                uidvalidity: coords.uidvalidity,
-            },
-        });
-    }
-
     let mut per_account_count: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
-    candidates.sort_by(|a, b| {
-        a.account
-            .0
-            .cmp(&b.account.0)
-            .then_with(|| b.unread.cmp(&a.unread))
-            .then_with(|| b.date.cmp(&a.date))
-            .then_with(|| b.uid.cmp(&a.uid))
-    });
     let mut result = Vec::new();
-    for candidate in candidates {
-        let count = per_account_count
-            .entry(candidate.account.0.clone())
-            .or_insert(0);
+    for row in rows {
+        let (message_id, account_id, folder, remote) = row?;
+        let (Some(folder), Some(remote)) = (folder, remote) else {
+            continue;
+        };
+        let count = per_account_count.entry(account_id.0.clone()).or_insert(0);
         if *count >= per_account {
             continue;
         }
         *count += 1;
-        result.push(candidate.candidate);
+        result.push(PrefetchCandidate {
+            account_id,
+            folder_id: FolderId(folder),
+            message_id,
+            remote: RemoteMessageId::new(remote),
+        });
     }
     Ok(result)
 }
@@ -750,60 +766,190 @@ fn preview_on(
         .unwrap_or_default())
 }
 
+/// One thread chosen for a list page: its partition key and its newest date
+/// within the listed scope.
+struct ListKey {
+    account: String,
+    thread: String,
+    date: i64,
+}
+
+/// Walk one folder's memberships newest-first (via the v20
+/// `message_collections(folder_id, date DESC)` index) and return the first
+/// `limit` distinct threads ordered by their newest in-folder date, then thread
+/// id (and account id when `by_account`). The walk stops as soon as the page is
+/// full and the next membership is strictly older than the page boundary, so
+/// its cost follows the page size rather than the folder size.
+///
+/// `before_date` is the exclusive cursor on a thread's newest in-folder date: a
+/// thread whose newest copy is at or after it belongs to an earlier page even
+/// if older copies fall below the cursor.
+fn newest_threads_in_folder(
+    conn: &Connection,
+    folder: &str,
+    limit: usize,
+    before_date: Option<i64>,
+    by_account: bool,
+) -> Result<Vec<ListKey>, StoreError> {
+    let mut keys: Vec<ListKey> = Vec::new();
+    if limit == 0 {
+        return Ok(keys);
+    }
+    let mut stmt = if before_date.is_some() {
+        conn.prepare_cached(
+            "SELECT m.account_id, m.thread_id, mc.date
+             FROM message_collections mc
+             JOIN messages m ON m.id = mc.message_id
+             WHERE mc.folder_id = ?1 AND mc.date < ?2
+             ORDER BY mc.date DESC",
+        )?
+    } else {
+        conn.prepare_cached(
+            "SELECT m.account_id, m.thread_id, mc.date
+             FROM message_collections mc
+             JOIN messages m ON m.id = mc.message_id
+             WHERE mc.folder_id = ?1 AND ?2 IS NULL
+             ORDER BY mc.date DESC",
+        )?
+    };
+    // Unary `+` on `account_id`: see `unified_conversations_on`.
+    let mut newer = conn.prepare_cached(
+        "SELECT EXISTS (
+             SELECT 1 FROM messages m
+             JOIN message_collections mc ON mc.message_id = m.id AND mc.folder_id = ?2
+             WHERE m.thread_id = ?1 AND (?4 IS NULL OR +m.account_id = ?4) AND m.date >= ?3
+         )",
+    )?;
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut rows = stmt.query(params![folder, before_date])?;
+    while let Some(row) = rows.next()? {
+        let account: String = row.get(0)?;
+        let thread: String = row.get(1)?;
+        let date: i64 = row.get(2)?;
+        if keys.len() >= limit && keys.last().is_some_and(|last| date < last.date) {
+            break;
+        }
+        let key = (
+            if by_account {
+                account.clone()
+            } else {
+                String::new()
+            },
+            thread.clone(),
+        );
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(before) = before_date {
+            let scoped_account = by_account.then_some(account.as_str());
+            let has_newer: bool = newer
+                .query_row(params![thread, folder, before, scoped_account], |row| {
+                    row.get(0)
+                })?;
+            if has_newer {
+                continue;
+            }
+        }
+        keys.push(ListKey {
+            account,
+            thread,
+            date,
+        });
+    }
+    sort_keys(&mut keys);
+    keys.truncate(limit);
+    Ok(keys)
+}
+
+fn sort_keys(keys: &mut [ListKey]) {
+    keys.sort_by(|left, right| {
+        right
+            .date
+            .cmp(&left.date)
+            .then_with(|| left.thread.cmp(&right.thread))
+            .then_with(|| left.account.cmp(&right.account))
+    });
+}
+
+/// Build one list row from a thread's scoped copies, newest first. Returns
+/// `None` when the thread has no copy in scope (it vanished mid-read).
+fn conversation_from_rows(
+    conn: &Connection,
+    thread: &str,
+    rows: &mut rusqlite::Rows<'_>,
+) -> Result<Option<Conversation>, StoreError> {
+    let mut newest: Option<(String, String, String, String, i64)> = None;
+    let mut message_count: u32 = 0;
+    let mut unread: u32 = 0;
+    let mut has_attachments = false;
+    while let Some(row) = rows.next()? {
+        let flags: i64 = row.get(6)?;
+        let attachments: bool = row.get(5)?;
+        message_count += 1;
+        if flags & 1 == 0 {
+            unread += 1;
+        }
+        has_attachments |= attachments;
+        if newest.is_none() {
+            newest = Some((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ));
+        }
+    }
+    let Some((account, subject, from_json, snippet, date)) = newest else {
+        return Ok(None);
+    };
+    Ok(Some(Conversation {
+        snippet: preview_on(conn, thread, snippet)?,
+        thread_id: ThreadId(thread.to_string()),
+        account_id: AccountId(account),
+        subject,
+        sender: sender_from_json(&from_json)?,
+        date,
+        message_count,
+        unread,
+        has_attachments,
+    }))
+}
+
 /// Conversation list for one folder: one row per thread using its newest
 /// message for display and aggregates over the copies in that folder.
+///
+/// The page's threads are chosen first through the indexed newest-first walk,
+/// then only those threads are aggregated, so a snapshot no longer ranks every
+/// message in a large folder.
 pub(crate) fn conversations_on(
     conn: &Connection,
     folder: &FolderId,
     limit: u32,
     before_date: Option<i64>,
 ) -> Result<Vec<Conversation>, StoreError> {
-    let mut stmt = conn.prepare(
-        "WITH scoped AS (
-             SELECT m.rowid AS rowid, m.thread_id AS thread_id, m.account_id AS account_id,
-                    m.subject AS subject, m.from_json AS from_json, m.snippet AS snippet,
-                    m.date AS date, m.has_attachments AS has_attachments, m.flags AS flags
-             FROM messages m
-             JOIN message_collections mc ON mc.message_id = m.id
-             WHERE mc.folder_id = ?1
-         ),
-         ranked AS (
-             SELECT
-                 thread_id, account_id, subject, from_json, snippet, date, has_attachments,
-                 COUNT(*) OVER (PARTITION BY thread_id) AS message_count,
-                 SUM(CASE WHEN (flags & 1) = 0 THEN 1 ELSE 0 END)
-                     OVER (PARTITION BY thread_id) AS unread,
-                 MAX(has_attachments) OVER (PARTITION BY thread_id) AS any_attachments,
-                 ROW_NUMBER() OVER (
-                     PARTITION BY thread_id ORDER BY date DESC, rowid DESC
-                 ) AS rank
-             FROM scoped
-         )
-         SELECT thread_id, account_id, subject, from_json, snippet, date,
-                message_count, unread, any_attachments
-         FROM ranked
-         WHERE rank = 1 AND (?2 IS NULL OR date < ?2)
-         ORDER BY date DESC, thread_id
-         LIMIT ?3",
+    let keys = newest_threads_in_folder(conn, &folder.0, limit as usize, before_date, false)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.account_id, m.subject, m.from_json, m.snippet, m.date,
+                m.has_attachments, m.flags
+         FROM messages m
+         JOIN message_collections mc ON mc.message_id = m.id AND mc.folder_id = ?2
+         WHERE m.thread_id = ?1
+         ORDER BY m.date DESC, m.rowid DESC",
     )?;
-    let mut rows = stmt.query(params![folder.0, before_date, i64::from(limit)])?;
-
-    let mut conversations = Vec::new();
-    while let Some(row) = rows.next()? {
-        let from_json: String = row.get(3)?;
-        let thread_id: String = row.get(0)?;
-        conversations.push(Conversation {
-            snippet: preview_on(conn, &thread_id, row.get(4)?)?,
-            thread_id: ThreadId(thread_id),
-            account_id: AccountId(row.get(1)?),
-            subject: row.get(2)?,
-            sender: sender_from_json(&from_json)?,
-            date: row.get(5)?,
-            message_count: row.get(6)?,
-            unread: row.get(7)?,
-            has_attachments: row.get(8)?,
-        });
+    let mut conversations = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut rows = stmt.query(params![key.thread, folder.0])?;
+        if let Some(conversation) = conversation_from_rows(conn, &key.thread, &mut rows)? {
+            conversations.push(conversation);
+        }
     }
+    conversations.sort_by(|left, right| {
+        right
+            .date
+            .cmp(&left.date)
+            .then_with(|| left.thread_id.0.cmp(&right.thread_id.0))
+    });
     Ok(conversations)
 }
 
@@ -811,56 +957,61 @@ pub(crate) fn conversations_on(
 /// account so a shared thread can never consume another account's message
 /// counts; the outer ordering is date DESC with stable thread/account
 /// tie-breakers so paging and tests are deterministic.
+///
+/// Each Inbox contributes its own newest-first page through the indexed walk;
+/// the union of those pages contains the global page, which is then merged,
+/// trimmed, and aggregated.
 pub(crate) fn unified_conversations_on(
     conn: &Connection,
     limit: u32,
 ) -> Result<Vec<Conversation>, StoreError> {
-    let mut stmt = conn.prepare(
-        "WITH scoped AS (
-             SELECT m.rowid AS rowid, m.account_id AS account_id, m.thread_id AS thread_id,
-                    m.subject AS subject, m.from_json AS from_json, m.snippet AS snippet,
-                    m.date AS date, m.has_attachments AS has_attachments, m.flags AS flags
-             FROM messages m
-             JOIN message_collections mc ON mc.message_id = m.id
-             JOIN folders f ON f.id = mc.folder_id AND f.kind = 'inbox'
-         ),
-         ranked AS (
-             SELECT
-                 account_id, thread_id, subject, from_json, snippet, date, has_attachments,
-                 COUNT(*) OVER (PARTITION BY account_id, thread_id) AS message_count,
-                 SUM(CASE WHEN (flags & 1) = 0 THEN 1 ELSE 0 END)
-                     OVER (PARTITION BY account_id, thread_id) AS unread,
-                 MAX(has_attachments) OVER (PARTITION BY account_id, thread_id) AS any_attachments,
-                 ROW_NUMBER() OVER (
-                     PARTITION BY account_id, thread_id ORDER BY date DESC, rowid DESC
-                 ) AS rank
-             FROM scoped
-         )
-         SELECT thread_id, account_id, subject, from_json, snippet, date,
-                message_count, unread, any_attachments
-         FROM ranked
-         WHERE rank = 1
-         ORDER BY date DESC, thread_id, account_id
-         LIMIT ?1",
-    )?;
-    let mut rows = stmt.query(params![i64::from(limit)])?;
-
-    let mut conversations = Vec::new();
-    while let Some(row) = rows.next()? {
-        let from_json: String = row.get(3)?;
-        let thread_id: String = row.get(0)?;
-        conversations.push(Conversation {
-            snippet: preview_on(conn, &thread_id, row.get(4)?)?,
-            thread_id: ThreadId(thread_id),
-            account_id: AccountId(row.get(1)?),
-            subject: row.get(2)?,
-            sender: sender_from_json(&from_json)?,
-            date: row.get(5)?,
-            message_count: row.get(6)?,
-            unread: row.get(7)?,
-            has_attachments: row.get(8)?,
-        });
+    let inboxes: Vec<String> = {
+        let mut stmt =
+            conn.prepare_cached("SELECT id FROM folders WHERE kind = 'inbox' ORDER BY id")?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    let mut keys: Vec<ListKey> = Vec::new();
+    for inbox in &inboxes {
+        keys.extend(newest_threads_in_folder(
+            conn,
+            inbox,
+            limit as usize,
+            None,
+            true,
+        )?);
     }
+    // A thread in several inboxes of one account appears once, at its newest.
+    sort_keys(&mut keys);
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    keys.retain(|key| seen.insert((key.account.clone(), key.thread.clone())));
+    keys.truncate(limit as usize);
+
+    // The unary `+` keeps the planner on `messages_thread`: an index on
+    // `account_id` would otherwise walk every message of the account per row.
+    let mut stmt = conn.prepare_cached(
+        "SELECT m.account_id, m.subject, m.from_json, m.snippet, m.date,
+                m.has_attachments, m.flags
+         FROM messages m
+         JOIN message_collections mc ON mc.message_id = m.id
+         JOIN folders f ON f.id = mc.folder_id AND f.kind = 'inbox'
+         WHERE m.thread_id = ?1 AND +m.account_id = ?2
+         ORDER BY m.date DESC, m.rowid DESC",
+    )?;
+    let mut conversations = Vec::with_capacity(keys.len());
+    for key in keys {
+        let mut rows = stmt.query(params![key.thread, key.account])?;
+        if let Some(conversation) = conversation_from_rows(conn, &key.thread, &mut rows)? {
+            conversations.push(conversation);
+        }
+    }
+    conversations.sort_by(|left, right| {
+        right
+            .date
+            .cmp(&left.date)
+            .then_with(|| left.thread_id.0.cmp(&right.thread_id.0))
+            .then_with(|| left.account_id.0.cmp(&right.account_id.0))
+    });
     Ok(conversations)
 }
 
@@ -947,6 +1098,7 @@ fn message_from_row(row: &Row<'_>) -> Result<StoredMessage, StoreError> {
     let from_json: String = row.get(7)?;
     let to_json: String = row.get(8)?;
     let cc_json: String = row.get(9)?;
+    let reply_to_json: String = row.get(17)?;
     let flags: i64 = row.get(12)?;
     let folder_id: Option<String> = row.get(15)?;
     let remote: Option<String> = row.get(16)?;
@@ -968,10 +1120,10 @@ fn message_from_row(row: &Row<'_>) -> Result<StoredMessage, StoreError> {
             from: decode_json(&from_json, "messages.from_json")?,
             to: decode_json(&to_json, "messages.to_json")?,
             cc: decode_json(&cc_json, "messages.cc_json")?,
-            // `Reply-To`/`Bcc` are learned from provider headers; the cache does
-            // not persist columns for them yet, so a stored row reads them back
-            // empty rather than inventing addresses.
-            reply_to: Vec::new(),
+            reply_to: decode_json(&reply_to_json, "messages.reply_to_json")?,
+            // `Bcc` is learned from provider headers; the cache does not
+            // persist it, so a stored row reads it back empty rather than
+            // inventing addresses.
             bcc: Vec::new(),
             date: row.get(10)?,
             size: row.get(11)?,

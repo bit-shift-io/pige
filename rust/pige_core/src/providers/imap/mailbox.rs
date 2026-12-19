@@ -14,7 +14,10 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::mail::{FolderKind, Uid, body_parts, check_attachment_size, extract_attachments};
+use crate::mail::{
+    AttachmentDisposition, FolderKind, Uid, body_parts, check_attachment_size, decode_rfc2047,
+    extract_attachments, safe_attachment_filename,
+};
 use crate::providers::error::ProviderError;
 use crate::providers::traits::MailboxService;
 use crate::providers::types::{
@@ -22,13 +25,22 @@ use crate::providers::types::{
     HistoryRequest, MessageRecord, OperationContext, RemoteAttachmentId, RemoteMessageId,
     SignatureStatus,
 };
-use crate::transport::{FolderState, MailTransport, RemoteFolder, RemoteMessage};
+use crate::transport::{FolderState, MailTransport, MessageStructure, RemoteFolder, RemoteMessage};
 
 use super::{identity, transport_error};
 
 /// Cursor payload version for [`ImapMailbox::history`]. A cursor from another
 /// version is rejected as [`crate::providers::ErrorKind::CursorInvalid`].
 const HISTORY_CURSOR_VERSION: u32 = 2;
+
+/// Messages up to this size are downloaded whole (one round trip, exact
+/// attachment metadata). Larger messages are read section by section so the
+/// size of their attachments never blocks reading their text.
+const WHOLE_FETCH_MAX_BYTES: u32 = crate::api::MAX_BODY_BYTES;
+
+/// Remote attachment ids minted by the section-wise read carry this prefix
+/// followed by the IMAP section path, e.g. `imap-section:2`.
+const SECTION_ID_PREFIX: &str = "imap-section:";
 
 /// Fallback page size when a caller asks for zero.
 const HISTORY_MIN_PAGE: u32 = 1;
@@ -79,6 +91,105 @@ impl ImapMailbox {
             .select(&folder)
             .await
             .map_err(transport_error)
+    }
+
+    /// SELECT the message's mailbox and return its UID, rejecting an id from
+    /// an older UIDVALIDITY epoch.
+    async fn select_message(&mut self, remote: &RemoteMessageId) -> Result<Uid, ProviderError> {
+        let coords = identity::decode_message(remote)
+            .ok_or_else(|| ProviderError::not_found("the message is not available"))?;
+        let folder_state = self.select_mailbox(&coords.mailbox).await?;
+        if folder_state.uidvalidity != coords.uidvalidity {
+            return Err(ProviderError::not_found("the message is not available"));
+        }
+        Ok(coords.uid)
+    }
+
+    /// Read a large multipart message without its attachments: fetch only the
+    /// first plain and HTML text sections, and describe every other leaf as an
+    /// attachment addressed by its section path.
+    async fn body_by_sections(
+        &mut self,
+        uid: Uid,
+        structure: &MessageStructure,
+    ) -> Result<BodyContent, ProviderError> {
+        let is_text_body = |leaf: &crate::transport::MimeLeaf, kind: &str| {
+            leaf.mime_type == kind
+                && leaf.disposition.as_deref() != Some("attachment")
+                && leaf.octets <= WHOLE_FETCH_MAX_BYTES
+        };
+        let plain = structure
+            .leaves
+            .iter()
+            .find(|leaf| is_text_body(leaf, "text/plain"));
+        let html = structure
+            .leaves
+            .iter()
+            .find(|leaf| is_text_body(leaf, "text/html"));
+        let wanted: Vec<String> = [plain, html]
+            .into_iter()
+            .flatten()
+            .map(|leaf| leaf.section.clone())
+            .collect();
+        let fetched = self
+            .transport
+            .fetch_sections(uid, &wanted)
+            .await
+            .map_err(transport_error)?;
+        let decode = |section: Option<&crate::transport::MimeLeaf>| {
+            let section = section?;
+            let (_, entity) = fetched.iter().find(|(name, _)| *name == section.section)?;
+            let (html, plain) = body_parts(entity);
+            if section.mime_type == "text/html" {
+                html
+            } else {
+                plain
+            }
+        };
+        let plain_text = decode(plain);
+        let html_text = decode(html);
+        let attachments = structure
+            .leaves
+            .iter()
+            .filter(|leaf| !wanted.contains(&leaf.section))
+            .filter(|leaf| !leaf.mime_type.starts_with("multipart/"))
+            .map(|leaf| {
+                let fallback = if leaf.mime_type == "message/rfc822" {
+                    "message.eml"
+                } else {
+                    "attachment"
+                };
+                let name = leaf
+                    .filename
+                    .as_deref()
+                    .map(decode_rfc2047)
+                    .unwrap_or_default();
+                let inline = leaf.disposition.as_deref() == Some("inline")
+                    || (leaf.disposition.is_none() && leaf.content_id.is_some());
+                let id = format!("{SECTION_ID_PREFIX}{}", leaf.section);
+                AttachmentDescriptor {
+                    remote_id: RemoteAttachmentId::from(id.clone()),
+                    part_id: id,
+                    filename: safe_attachment_filename(&name, fallback),
+                    content_type: leaf.mime_type.clone(),
+                    // BODYSTRUCTURE reports encoded octets; base64 is ~4/3.
+                    size: u64::from(leaf.octets) * 3 / 4,
+                    content_id: leaf.content_id.clone(),
+                    disposition: if inline && leaf.content_id.is_some() {
+                        AttachmentDisposition::Inline
+                    } else {
+                        AttachmentDisposition::Attachment
+                    },
+                }
+            })
+            .collect();
+        Ok(BodyContent {
+            plain_text,
+            html: html_text,
+            raw: None,
+            attachments,
+            signature: SignatureStatus::NotApplicable,
+        })
     }
 
     /// Fetch the raw message named by `remote`, returning its mailbox and raw
@@ -163,7 +274,35 @@ impl MailboxService for ImapMailbox {
         ctx: &OperationContext,
     ) -> Result<BodyContent, ProviderError> {
         ctx.ensure_active()?;
-        let (_mailbox, raw) = self.fetch_raw(id).await?;
+        // A large message is read section by section: its attachments must
+        // never stop the text from being shown. Small messages keep the
+        // single whole-message fetch.
+        let uid = self.select_message(id).await?;
+        // Structure is only an optimisation: a server whose BODYSTRUCTURE the
+        // parser rejects still gets the whole-message read that always worked.
+        let structure = match self.transport.fetch_structure(uid).await {
+            Ok(structure) => structure,
+            Err(error) => {
+                log::debug!("BODYSTRUCTURE unavailable, reading whole message: {error}");
+                None
+            }
+        };
+        if let Some(structure) = structure
+            && structure.size > WHOLE_FETCH_MAX_BYTES
+        {
+            if structure.multipart {
+                return self.body_by_sections(uid, &structure).await;
+            }
+            return Err(ProviderError::unsupported(
+                "this message is too large to display",
+            ));
+        }
+        // The mailbox is already selected under the id's epoch.
+        let raw = self
+            .transport
+            .fetch_body(uid)
+            .await
+            .map_err(transport_error)?;
         Ok(body_content(&raw))
     }
 
@@ -174,6 +313,24 @@ impl MailboxService for ImapMailbox {
         ctx: &OperationContext,
     ) -> Result<Vec<u8>, ProviderError> {
         ctx.ensure_active()?;
+        if let Some(section) = id.as_str().strip_prefix(SECTION_ID_PREFIX) {
+            let uid = self.select_message(message).await?;
+            let fetched = self
+                .transport
+                .fetch_sections(uid, &[section.to_string()])
+                .await
+                .map_err(transport_error)?;
+            let (_, entity) = fetched
+                .into_iter()
+                .next()
+                .ok_or_else(|| ProviderError::not_found("the attachment is not in this message"))?;
+            let bytes = crate::mail::entity_bytes(&entity)
+                .ok_or_else(|| ProviderError::not_found("the attachment could not be decoded"))?;
+            check_attachment_size(bytes.len() as u64).map_err(|_| {
+                ProviderError::unsupported("the attachment is larger than the client accepts")
+            })?;
+            return Ok(bytes);
+        }
         let (_mailbox, raw) = self.fetch_raw(message).await?;
         let bytes = crate::mail::attachment_bytes(&raw, id.as_str())
             .ok_or_else(|| ProviderError::not_found("the attachment is not in this message"))?;

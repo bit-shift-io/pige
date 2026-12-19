@@ -14,9 +14,15 @@ path = "src/main.rs"
 default = []
 provider-google = ["pige_core/provider-google"]
 provider-proton = ["pige_core/provider-proton"]
+# HTML mail engines for the reader (see docs/html-rendering.md).
+html-blitz = ["pige_render/blitz"]
+html-servo = ["pige_render/servo"]
+# Let the rendered view fetch remote images when the user asks.
+remote-images = ["pige_core/remote-images"]
 
 [dependencies]
 pige_core = { path = "../pige_core" }
+pige_render = { path = "../pige_render" }
 serde_json = "1"
 url = "2"
 # Iced is pinned exactly as qlaunch does (bitshift, MIT), including the
@@ -27,6 +33,10 @@ iced_android = { git = "https://github.com/Santuzius/iced_android", tag = "v0.1.
 tokio = { version = "1", features = ["sync", "rt-multi-thread", "time"] }
 futures = { version = "0.3", features = ["executor"] }
 log = "0.4"
+# Local time zone for list and reader dates (already in the tree via
+# mail-parser's dependencies); `clock` reads the system zone database on
+# desktop and Android.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # One logging pipeline for both platforms: the subscriber captures this
 # crate's `log` records and the vendored Proton transport's `tracing` events
 # (wire request/status/timing). Desktop writes stdout; Android writes logcat

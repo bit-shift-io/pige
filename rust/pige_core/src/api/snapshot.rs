@@ -102,7 +102,9 @@ pub enum MessageBody {
     /// A body fetch is in flight for this message.
     Loading,
     /// The parsed document, ready to render.
-    Document(MailDocument),
+    /// Shared: snapshots are cloned on every change, and a long document must
+    /// not be deep-copied each time.
+    Document(std::sync::Arc<MailDocument>),
     /// The raw message exceeds the fetch cap and was not downloaded.
     TooLarge,
     /// The body could not be fetched or decrypted. The string is the

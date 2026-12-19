@@ -364,6 +364,21 @@ impl MailTransport for FakeTransportHandle {
         self.0.lock().await.fetch_body(uid).await
     }
 
+    async fn fetch_structure(
+        &mut self,
+        uid: crate::mail::Uid,
+    ) -> std::result::Result<Option<crate::transport::MessageStructure>, TransportError> {
+        self.0.lock().await.fetch_structure(uid).await
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uid: crate::mail::Uid,
+        sections: &[String],
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, TransportError> {
+        self.0.lock().await.fetch_sections(uid, sections).await
+    }
+
     async fn fetch_flags(
         &mut self,
         uids: &[crate::mail::Uid],

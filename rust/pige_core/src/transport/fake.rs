@@ -9,8 +9,8 @@ use tokio::sync::Semaphore;
 use crate::mail::{Flags, Uid};
 
 use super::{
-    Capabilities, FlagOp, FolderState, MailTransport, RemoteFolder, RemoteMessage, TransportError,
-    UidRange,
+    Capabilities, FlagOp, FolderState, MailTransport, MessageStructure, RemoteFolder,
+    RemoteMessage, TransportError, UidRange,
 };
 
 /// Transport whose behavior is fully driven by its public fields. Messages and
@@ -27,6 +27,11 @@ pub struct FakeTransport {
     pub texts: HashMap<String, HashMap<Uid, String>>,
     /// Folder name -> UID -> raw body bytes returned by `fetch_body`.
     pub bodies: HashMap<String, HashMap<Uid, Vec<u8>>>,
+    /// Folder name -> UID -> structure returned by `fetch_structure`. A UID
+    /// without one reports no structure, so the reader fetches it whole.
+    pub structures: HashMap<String, HashMap<Uid, MessageStructure>>,
+    /// Folder name -> (UID, section) -> MIME entity returned by `fetch_sections`.
+    pub sections: HashMap<String, HashMap<(Uid, String), Vec<u8>>>,
     /// UIDs returned by every `search` call, for Sent-copy evidence tests.
     pub search_results: Vec<Uid>,
     /// Folder name -> UIDs returned by `search` while that folder is selected.
@@ -59,6 +64,7 @@ pub struct FakeTransport {
     pub fetch_flags_calls: Vec<(String, Vec<Uid>)>,
     pub fetch_texts_calls: Vec<(String, Vec<Uid>, usize)>,
     pub fetch_body_calls: Vec<(String, Uid)>,
+    pub fetch_sections_calls: Vec<(String, Uid, Vec<String>)>,
     pub search_calls: Vec<(String, String)>,
     pub append_calls: Vec<(String, Vec<u8>, Flags)>,
     /// Mutation call recordings: (selected folder, uids, ...).
@@ -101,6 +107,7 @@ impl FakeTransport {
         self.fetch_flags_calls.clear();
         self.fetch_texts_calls.clear();
         self.fetch_body_calls.clear();
+        self.fetch_sections_calls.clear();
         self.search_calls.clear();
         self.append_calls.clear();
         self.store_flags_calls.clear();
@@ -146,6 +153,7 @@ impl MailTransport for FakeTransport {
                 uidvalidity: 1,
                 uidnext: 1,
                 exists: 0,
+                highest_modseq: None,
             }))
     }
 
@@ -237,6 +245,37 @@ impl MailTransport for FakeTransport {
                     .cloned()
                     .unwrap_or_default();
                 (*uid, truncate(&text, max_bytes))
+            })
+            .collect())
+    }
+
+    async fn fetch_structure(
+        &mut self,
+        uid: Uid,
+    ) -> Result<Option<MessageStructure>, TransportError> {
+        let folder = self.current_folder()?;
+        Ok(self
+            .structures
+            .get(&folder)
+            .and_then(|map| map.get(&uid))
+            .cloned())
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uid: Uid,
+        sections: &[String],
+    ) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+        let folder = self.current_folder()?;
+        self.fetch_sections_calls
+            .push((folder.clone(), uid, sections.to_vec()));
+        Ok(sections
+            .iter()
+            .filter_map(|section| {
+                self.sections
+                    .get(&folder)
+                    .and_then(|map| map.get(&(uid, section.clone())))
+                    .map(|entity| (section.clone(), entity.clone()))
             })
             .collect())
     }

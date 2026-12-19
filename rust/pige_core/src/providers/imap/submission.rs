@@ -27,12 +27,15 @@ use crate::providers::types::{
     SubmissionReceipt, SubmissionRequest,
 };
 use crate::send::compose::{build_mime_with_parts, raw_message_id};
-use crate::transport::{RemoteFolder, TransportError};
+use crate::transport::{MailTransport, RemoteFolder, TransportError};
 
 /// Client-appended Sent copies over the existing IMAP/SMTP transports.
 pub struct ImapSubmission {
     transports: Arc<dyn TransportFactory>,
     account: Account,
+    /// The session's IMAP connection, when built inside a session; without
+    /// it each operation opens its own.
+    shared: Option<super::SharedImap>,
 }
 
 impl ImapSubmission {
@@ -40,6 +43,21 @@ impl ImapSubmission {
         Self {
             transports,
             account,
+            shared: None,
+        }
+    }
+
+    /// Use the session's IMAP connection instead of opening a new one.
+    pub(crate) fn with_imap(mut self, shared: super::SharedImap) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    /// The session's IMAP connection, or a newly opened one.
+    async fn imap_connection(&self) -> crate::platform::Result<Box<dyn MailTransport>> {
+        match &self.shared {
+            Some(shared) => Ok(Box::new(super::SharedTransport::new(shared.clone()))),
+            None => self.transports.imap(&self.account).await,
         }
     }
 
@@ -108,6 +126,7 @@ impl SubmissionService for ImapSubmission {
         // A failure to open the SMTP connection means nothing was delivered, so
         // the queued row can be retried safely.
         let mut smtp = self.transports.smtp(&self.account).await.map_err(|error| {
+            log::warn!("{} connect failed: {error}", module_path!());
             ProviderError::offline("the mail server is not reachable").with_source_detail(error)
         })?;
 
@@ -177,7 +196,7 @@ impl ImapSubmission {
             ));
         };
 
-        let mut imap = self.transports.imap(&self.account).await.map_err(|error| {
+        let mut imap = self.imap_connection().await.map_err(|error| {
             ProviderError::transient("could not reach the Sent folder").with_source_detail(error)
         })?;
         let folders = imap
@@ -247,7 +266,7 @@ impl ImapSubmission {
             return Ok(());
         };
         ctx.ensure_active()?;
-        let mut imap = self.transports.imap(&self.account).await.map_err(|error| {
+        let mut imap = self.imap_connection().await.map_err(|error| {
             ProviderError::transient("could not reach the Drafts folder").with_source_detail(error)
         })?;
         let folders = imap

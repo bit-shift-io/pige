@@ -6,6 +6,7 @@
 
 mod ast;
 mod parse;
+pub mod render;
 mod sanitize;
 
 pub use ast::{Block, ImageSource, Inline, InlineStyle, MailDocument};

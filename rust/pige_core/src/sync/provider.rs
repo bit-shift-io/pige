@@ -69,6 +69,8 @@ pub struct WorkBudget {
     pub max_pages: u32,
     /// Wall-clock instant the pass must stop by.
     pub deadline: tokio::time::Instant,
+    /// Passed through to [`SyncRequest::secondary_folder_secs`].
+    pub secondary_folder_secs: Option<u64>,
 }
 
 impl WorkBudget {
@@ -77,7 +79,14 @@ impl WorkBudget {
             page_size,
             max_pages,
             deadline,
+            secondary_folder_secs: None,
         }
+    }
+
+    /// Re-check folders other than Inbox and Sent at most every `interval`.
+    pub fn with_secondary_interval(mut self, interval: std::time::Duration) -> Self {
+        self.secondary_folder_secs = Some(interval.as_secs());
+        self
     }
 
     /// A budget that stops `timeout` from now.
@@ -109,6 +118,30 @@ pub async fn sync_account(
     ctx: &OperationContext,
     budget: WorkBudget,
 ) -> Result<SyncReport, SyncError> {
+    sync_account_paced(store, session, ctx, budget, Pacing::default()).await
+}
+
+/// How a pass shares the account with interactive work and reports progress.
+#[derive(Default, Clone, Copy)]
+pub struct Pacing<'a> {
+    /// When set, the account gate is taken per page (fetch through commit) and
+    /// released between pages, so a user's archive or mark-read runs between
+    /// pages instead of waiting for the whole pass. The caller must not
+    /// already hold the gate.
+    pub scheduler: Option<&'a crate::sync::scheduler::AccountScheduler>,
+    /// Called after each committed page, so the UI can show mail as it lands
+    /// instead of when the whole pass ends.
+    pub on_page: Option<&'a (dyn Fn() + Send + Sync)>,
+}
+
+/// [`sync_account`] with per-page gating and progress reporting.
+pub async fn sync_account_paced(
+    store: &Store,
+    session: &mut ProviderSession,
+    ctx: &OperationContext,
+    budget: WorkBudget,
+    pacing: Pacing<'_>,
+) -> Result<SyncReport, SyncError> {
     ctx.ensure_active().map_err(SyncError::Provider)?;
     // Never do network work for an account that was invalidated while this
     // pass was queued; the in-transaction check fences the actual writes.
@@ -123,7 +156,7 @@ pub async fn sync_account(
         Err(StoreError::LeaseHeld) => return Ok(SyncReport::default()),
         Err(error) => return Err(SyncError::Store(error)),
     };
-    let result = sync_account_leased(store, session, ctx, budget, &lease).await;
+    let result = sync_account_leased(store, session, ctx, budget, &lease, pacing).await;
     // The lease row stays behind with a past expiry, so the fencing token keeps
     // increasing across hand-offs even when a process dies mid-pass.
     let _ = store.release_lease(&lease);
@@ -136,6 +169,7 @@ async fn sync_account_leased(
     ctx: &OperationContext,
     budget: WorkBudget,
     lease: &AccountLease,
+    pacing: Pacing<'_>,
 ) -> Result<SyncReport, SyncError> {
     let key = account_job(&ctx.account);
     let transport = session.provider.as_str().to_string();
@@ -145,13 +179,33 @@ async fn sync_account_leased(
     let mut pending_reset = false;
 
     loop {
+        // Running out of time ends the pass with what it committed: the
+        // report carries the new-mail notifications for pages already stored,
+        // and an error here would drop them for good (the next pass sees those
+        // messages as known, not new).
+        if pages >= budget.max_pages.max(1)
+            || tokio::time::Instant::now() >= budget.deadline
+            || tokio::time::Instant::now() >= ctx.deadline
+        {
+            break;
+        }
         ctx.ensure_active().map_err(SyncError::Provider)?;
-        if pages >= budget.max_pages.max(1) {
-            break;
-        }
-        if tokio::time::Instant::now() >= budget.deadline {
-            break;
-        }
+
+        // Hold the account gate for this page only: the page's read and its
+        // commit stay atomic with respect to mutations, while a mutation
+        // queued meanwhile runs before the next page is read.
+        let _page_gate = match pacing.scheduler {
+            Some(scheduler) => match scheduler.acquire_page(ctx).await {
+                Ok(gate) => Some(gate),
+                Err(crate::sync::scheduler::SchedulerError::Deadline) => break,
+                Err(error) => {
+                    return Err(SyncError::Provider(
+                        crate::providers::ProviderError::cancelled(error.to_string()),
+                    ));
+                }
+            },
+            None => None,
+        };
 
         // Re-read the durable cursor each iteration: it is both the cursor the
         // provider pages from and the expected-previous value of the commit, so
@@ -161,10 +215,12 @@ async fn sync_account_leased(
         let request = SyncRequest {
             cursor: request_cursor,
             initial_limit: budget.page_size.max(1),
+            secondary_folder_secs: budget.secondary_folder_secs,
         };
 
         // The page may hit the network, so race it against cancellation and the
         // deadline: a stalled provider call must not outlive this pass.
+        let page_started = std::time::Instant::now();
         let page = match ctx
             .bound(session.sync_service()?.next_page(request, ctx))
             .await
@@ -200,9 +256,17 @@ async fn sync_account_leased(
 
         match store.apply_change_page(ctx, &key, &transport, stored.as_ref(), &page, Some(lease)) {
             Ok(()) => {
+                log::debug!(
+                    "sync page {pages}: {} changes in {:.2}s",
+                    page.changes.len(),
+                    page_started.elapsed().as_secs_f32()
+                );
                 pages += 1;
                 pending_reset = false;
                 collect_notifications(store, &transport, &key, &page, &mut report)?;
+                if let Some(on_page) = pacing.on_page {
+                    on_page();
+                }
             }
             // A newer writer advanced the job while this page was in flight.
             // Discard it; the next pass resumes from the durable checkpoint.
@@ -213,7 +277,9 @@ async fn sync_account_leased(
         if !page.has_more {
             break;
         }
-        // Let other account work run between pages. No lock is held here.
+        // Release the page gate, then let other account work run between
+        // pages. No lock is held here.
+        drop(_page_gate);
         tokio::task::yield_now().await;
     }
 

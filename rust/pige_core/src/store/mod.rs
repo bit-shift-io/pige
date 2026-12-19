@@ -214,7 +214,12 @@ impl Store {
 
         let conn = Connection::open(path)?;
         let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        // NORMAL is durable against application crashes in WAL mode and only
+        // risks the last commits on power loss, which a mail cache re-syncs;
+        // FULL would fsync on every small sync transaction.
+        conn.execute_batch(
+            "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
             path: path.to_path_buf(),

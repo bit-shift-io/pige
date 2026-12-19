@@ -78,6 +78,7 @@ impl Store {
             params![id.0, folder.0],
         )?;
         self.bump_thread_for(id)?;
+        self.recompute_folder_unread(folder)?;
         Ok(())
     }
 
@@ -89,6 +90,7 @@ impl Store {
             params![id.0, folder.0],
         )?;
         self.bump_thread_for(id)?;
+        self.recompute_folder_unread(folder)?;
         Ok(())
     }
 

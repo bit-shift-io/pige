@@ -52,6 +52,14 @@ class MainActivity : IcedActivity() {
         super.onSaveInstanceState(outState)
     }
 
+    // Android cuts a backgrounded app off the network within seconds, which
+    // kills any sync or body download still running in this process. Hand the
+    // rest to a one-off WorkManager run, which the system lets reach the network.
+    override fun onStop() {
+        PigeBridge.syncAfterLeaving()
+        super.onStop()
+    }
+
     override fun onDestroy() {
         PigeBridge.clearActivity(this)
         super.onDestroy()

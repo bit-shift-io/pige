@@ -28,11 +28,16 @@ fn init_logging() {
 
 static API_INIT: Mutex<()> = Mutex::new(());
 
-/// Wall-clock budget for one WorkManager maintenance run. WorkManager may stop
+/// Wall-clock budget for the work after mail sync in one WorkManager
+/// maintenance run (body prefetch, history, contacts); mail sync itself has
+/// its own longer cap in the core. WorkManager may stop
 /// the worker earlier; cancellation then leaves the last committed page and
 /// checkpoint durable. This is deliberately a bounded burst, not continuous
 /// background synchronization.
 const NATIVE_MAINTENANCE_BUDGET: Duration = Duration::from_secs(25);
+/// Longest one maintenance run spends on mail sync. WorkManager allows a
+/// worker ten minutes; a quiet pass finishes in seconds.
+const NATIVE_MAIL_BUDGET: Duration = Duration::from_secs(120);
 
 fn initialize_api(origin: &str) -> bool {
     // The activity and a WorkManager worker can race on a cold start. Keep the
@@ -131,7 +136,10 @@ pub extern "system" fn Java_bitshift_pige_SyncWorker_nativeSyncAll(
             return 1;
         }
     };
-    match runtime.block_on(api::run_maintenance(NATIVE_MAINTENANCE_BUDGET)) {
+    match runtime.block_on(api::run_maintenance_with(
+        NATIVE_MAIL_BUDGET,
+        NATIVE_MAINTENANCE_BUDGET,
+    )) {
         Ok(()) => {
             log::info!("nativeSyncAll: maintenance pass finished");
             0

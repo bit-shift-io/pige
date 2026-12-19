@@ -103,6 +103,14 @@ pub fn attachment_bytes(raw: &[u8], part_id: &str) -> Option<Vec<u8>> {
         .map(|part| part.decoded().into_owned())
 }
 
+/// Decode a standalone MIME entity (a section's MIME header followed by its
+/// transfer-encoded body) into its content bytes. A `message/rfc822` entity
+/// yields the enclosed message.
+pub fn entity_bytes(entity: &[u8]) -> Option<Vec<u8>> {
+    let message = MessageParser::new().parse(entity)?;
+    Some(message.root_part().decoded().into_owned())
+}
+
 /// Reject an attachment whose decoded size exceeds [`MAX_ATTACHMENT_BYTES`].
 pub fn check_attachment_size(size: u64) -> Result<(), AttachmentError> {
     if size > MAX_ATTACHMENT_BYTES {

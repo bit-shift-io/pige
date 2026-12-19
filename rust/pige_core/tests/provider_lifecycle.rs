@@ -325,6 +325,7 @@ fn fake_transport() -> FakeTransport {
                     uidvalidity: 1,
                     uidnext: 2,
                     exists: 1,
+                    highest_modseq: None,
                 },
             ),
             (
@@ -333,6 +334,7 @@ fn fake_transport() -> FakeTransport {
                     uidvalidity: 1,
                     uidnext: 1,
                     exists: 0,
+                    highest_modseq: None,
                 },
             ),
         ]

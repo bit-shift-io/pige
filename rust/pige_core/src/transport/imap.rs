@@ -9,9 +9,10 @@ use futures::TryStreamExt;
 use crate::account::Account;
 use crate::mail::{Flags, FolderKind, Uid, snippet_from_message};
 use crate::transport::{
-    Capabilities, FlagOp, FolderState, MailTransport, RemoteFolder, RemoteMessage, TransportError,
-    UidRange,
+    Capabilities, FlagOp, FolderState, MailTransport, MessageStructure, MimeLeaf, RemoteFolder,
+    RemoteMessage, TransportError, UidRange,
 };
+use async_imap::imap_proto::{BodyStructure, MessageSection, SectionPath};
 
 use super::tls::{self, TlsStream};
 
@@ -176,15 +177,22 @@ impl MailTransport for ImapTransport {
     }
 
     async fn select(&mut self, folder: &RemoteFolder) -> Result<FolderState, TransportError> {
-        let mailbox = self
-            .session
-            .select(encode_modified_utf7(&folder.name))
-            .await
-            .map_err(transport_err)?;
+        // With CONDSTORE the SELECT also reports HIGHESTMODSEQ, which lets an
+        // idle sync skip the per-message flag fetch for an unchanged folder.
+        self.ensure_capabilities().await?;
+        let condstore = self.has_capability("CONDSTORE");
+        let name = encode_modified_utf7(&folder.name);
+        let mailbox = if condstore {
+            self.session.select_condstore(name).await
+        } else {
+            self.session.select(name).await
+        }
+        .map_err(transport_err)?;
         Ok(FolderState {
             uidvalidity: mailbox.uid_validity.unwrap_or(0),
             uidnext: mailbox.uid_next.unwrap_or(0),
             exists: mailbox.exists,
+            highest_modseq: mailbox.highest_modseq,
         })
     }
 
@@ -266,6 +274,83 @@ impl MailTransport for ImapTransport {
             }
         }
         Ok(Vec::new())
+    }
+
+    async fn fetch_structure(
+        &mut self,
+        uid: Uid,
+    ) -> Result<Option<MessageStructure>, TransportError> {
+        let stream = self
+            .session
+            .uid_fetch(uid.0.to_string(), "(UID RFC822.SIZE BODYSTRUCTURE)")
+            .await
+            .map_err(transport_err)?;
+        futures::pin_mut!(stream);
+        let mut found = None;
+        while let Some(fetch) = stream.try_next().await.map_err(transport_err)? {
+            if found.is_some() {
+                continue;
+            }
+            if let Some(structure) = fetch.bodystructure() {
+                let mut leaves = Vec::new();
+                flatten_structure(structure, &[], &mut leaves);
+                found = Some(MessageStructure {
+                    size: fetch.size.unwrap_or(0),
+                    multipart: matches!(structure, BodyStructure::Multipart { .. }),
+                    leaves,
+                });
+            }
+        }
+        Ok(found)
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uid: Uid,
+        sections: &[String],
+    ) -> Result<Vec<(String, Vec<u8>)>, TransportError> {
+        if sections.is_empty() {
+            return Ok(Vec::new());
+        }
+        let parsed: Vec<Vec<u32>> = sections
+            .iter()
+            .map(|section| parse_section(section))
+            .collect::<Option<_>>()
+            .ok_or_else(|| TransportError("invalid IMAP section path".to_string()))?;
+        let items: Vec<String> = sections
+            .iter()
+            .map(|section| format!("BODY.PEEK[{section}.MIME] BODY.PEEK[{section}]"))
+            .collect();
+        let query = format!("(UID {})", items.join(" "));
+        let stream = self
+            .session
+            .uid_fetch(uid.0.to_string(), query)
+            .await
+            .map_err(transport_err)?;
+        futures::pin_mut!(stream);
+        let mut out = Vec::new();
+        while let Some(fetch) = stream.try_next().await.map_err(transport_err)? {
+            if !out.is_empty() {
+                continue;
+            }
+            for (section, path) in sections.iter().zip(&parsed) {
+                let mime =
+                    fetch.section(&SectionPath::Part(path.clone(), Some(MessageSection::Mime)));
+                let body = fetch.section(&SectionPath::Part(path.clone(), None));
+                let Some(body) = body else { continue };
+                let mut entity = Vec::with_capacity(body.len() + 256);
+                match mime {
+                    Some(mime) => entity.extend_from_slice(mime),
+                    None => entity.extend_from_slice(b"\r\n"),
+                }
+                if !entity.ends_with(b"\r\n\r\n") && !entity.ends_with(b"\n\n") {
+                    entity.extend_from_slice(b"\r\n");
+                }
+                entity.extend_from_slice(body);
+                out.push((section.clone(), entity));
+            }
+        }
+        Ok(out)
     }
 
     async fn fetch_flags(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, Flags)>, TransportError> {
@@ -434,6 +519,69 @@ impl MailTransport for ImapTransport {
 }
 
 /// Map an async-imap error (or any displayable error) into a [`TransportError`].
+/// Flatten a `BODYSTRUCTURE` into its leaves with RFC 3501 section paths. A
+/// nested `message/rfc822` is one leaf (it is offered as an attachment, never
+/// descended into).
+fn flatten_structure(structure: &BodyStructure<'_>, path: &[u32], out: &mut Vec<MimeLeaf>) {
+    let section = |path: &[u32]| {
+        if path.is_empty() {
+            "1".to_string()
+        } else {
+            path.iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(".")
+        }
+    };
+    let (common, other) = match structure {
+        BodyStructure::Multipart { bodies, .. } => {
+            for (index, body) in bodies.iter().enumerate() {
+                let mut child = path.to_vec();
+                child.push(index as u32 + 1);
+                flatten_structure(body, &child, out);
+            }
+            return;
+        }
+        BodyStructure::Basic { common, other, .. }
+        | BodyStructure::Text { common, other, .. }
+        | BodyStructure::Message { common, other, .. } => (common, other),
+    };
+    let param = |params: &Option<Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)>>,
+                 name: &str| {
+        params.as_ref().and_then(|params| {
+            params
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.to_string())
+        })
+    };
+    let filename = common
+        .disposition
+        .as_ref()
+        .and_then(|disposition| param(&disposition.params, "filename"))
+        .or_else(|| param(&common.ty.params, "name"));
+    out.push(MimeLeaf {
+        section: section(path),
+        mime_type: format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase(),
+        disposition: common
+            .disposition
+            .as_ref()
+            .map(|disposition| disposition.ty.to_ascii_lowercase()),
+        filename,
+        content_id: other.id.as_ref().map(|id| id.to_string()),
+        octets: other.octets,
+    });
+}
+
+/// Parse a dotted IMAP section path (`1.2.3`) into its numbers.
+fn parse_section(section: &str) -> Option<Vec<u32>> {
+    let parts: Option<Vec<u32>> = section
+        .split('.')
+        .map(|part| part.parse::<u32>().ok().filter(|n| *n > 0))
+        .collect();
+    parts.filter(|parts| !parts.is_empty())
+}
+
 fn transport_err<E: std::fmt::Display>(e: E) -> TransportError {
     TransportError(e.to_string())
 }

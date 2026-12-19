@@ -547,6 +547,7 @@ async fn drive_sync(sync: &mut GmailSync) -> (Vec<MailChange>, ProviderCursor) {
                 SyncRequest {
                     cursor: cursor.clone(),
                     initial_limit: 300,
+                    secondary_folder_secs: None,
                 },
                 &context(),
             )
@@ -809,6 +810,7 @@ async fn history_404_reconciles_without_emptying_cache() {
             SyncRequest {
                 cursor: Some(cursor),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -828,6 +830,7 @@ async fn history_404_reconciles_without_emptying_cache() {
                 SyncRequest {
                     cursor: cursor.clone(),
                     initial_limit: 300,
+                    secondary_folder_secs: None,
                 },
                 &context(),
             )
@@ -875,6 +878,7 @@ async fn history_pages_do_not_skip_added_then_deleted_message() {
             SyncRequest {
                 cursor: Some(cursor),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -889,6 +893,7 @@ async fn history_pages_do_not_skip_added_then_deleted_message() {
             SyncRequest {
                 cursor: Some(first.checkpoint),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -920,6 +925,7 @@ async fn deleted_get_404_during_page_is_tombstone() {
             SyncRequest {
                 cursor: Some(cursor),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -947,6 +953,7 @@ async fn partial_metadata_batch_does_not_advance_cursor() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -963,6 +970,7 @@ async fn partial_metadata_batch_does_not_advance_cursor() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1027,6 +1035,7 @@ async fn user_label_rename_preserves_collection_id() {
             SyncRequest {
                 cursor: Some(cursor),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1238,6 +1247,7 @@ async fn other_folder_on_demand_is_supported() {
             SyncRequest {
                 cursor: Some(cursor),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1369,6 +1379,7 @@ async fn history_unknown_ids_are_idempotent() {
             SyncRequest {
                 cursor: Some(cursor.clone()),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1476,6 +1487,7 @@ async fn all_mail_on_demand_lists_account_wide() {
             SyncRequest {
                 cursor: Some(cursor),
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )

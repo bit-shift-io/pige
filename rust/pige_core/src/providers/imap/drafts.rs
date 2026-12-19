@@ -32,6 +32,9 @@ use crate::transport::{MailTransport, RemoteFolder};
 pub struct ImapDrafts {
     transports: Arc<dyn TransportFactory>,
     account: Account,
+    /// The session's IMAP connection, when built inside a session; without
+    /// it each operation opens its own.
+    shared: Option<super::SharedImap>,
 }
 
 impl ImapDrafts {
@@ -39,11 +42,27 @@ impl ImapDrafts {
         Self {
             transports,
             account,
+            shared: None,
+        }
+    }
+
+    /// Use the session's IMAP connection instead of opening a new one.
+    pub(crate) fn with_imap(mut self, shared: super::SharedImap) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
+    /// The session's IMAP connection, or a newly opened one.
+    async fn imap_connection(&self) -> crate::platform::Result<Box<dyn MailTransport>> {
+        match &self.shared {
+            Some(shared) => Ok(Box::new(super::SharedTransport::new(shared.clone()))),
+            None => self.transports.imap(&self.account).await,
         }
     }
 
     async fn open_imap(&self) -> Result<Box<dyn MailTransport>, ProviderError> {
-        self.transports.imap(&self.account).await.map_err(|error| {
+        self.imap_connection().await.map_err(|error| {
+            log::warn!("{} connect failed: {error}", module_path!());
             ProviderError::offline("the mail server is not reachable").with_source_detail(error)
         })
     }

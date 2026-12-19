@@ -157,6 +157,7 @@ fn mutation_transport(capabilities: Capabilities) -> FakeTransport {
                 uidvalidity: 1,
                 uidnext: 2,
                 exists: 1,
+                highest_modseq: None,
             },
         )]),
         ..FakeTransport::default()
@@ -671,6 +672,7 @@ async fn reader_open_read_survives_a_sync() {
             uidvalidity: 1,
             uidnext: 2,
             exists: 1,
+            highest_modseq: None,
         },
     )]);
     harness.factory.add_transport(account.clone(), transport);
@@ -718,6 +720,7 @@ async fn move_into_an_other_folder_syncs_the_destination() {
                 uidvalidity: 1,
                 uidnext: 2,
                 exists: 1,
+                highest_modseq: None,
             },
         )]),
         ..FakeTransport::default()

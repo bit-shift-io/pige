@@ -1,0 +1,31 @@
+# Standalone on purpose: servo 0.9 cannot share a Cargo.lock with pige
+# (stylo / libsqlite3-sys `links` collisions and an icu pin from mozjs), so
+# it is built as its own workspace and run by pige as a helper process.
+[workspace]
+
+[package]
+name = "servo_helper"
+version = "2026.11.5"
+edition = "2024"
+description = "Renders sanitized HTML mail with Servo for pige, over stdin/stdout"
+publish = false
+
+[[bin]]
+name = "pige-servo-helper"
+path = "src/main.rs"
+
+[dependencies]
+# No default features: no devtools, clipboard, multiprocess or JIT; media
+# (GStreamer), WebGL and WebGPU stay off.
+servo = { version = "0.9", default-features = false, features = ["bundled", "harfrust", "aws-lc-rs"] }
+euclid = "0.22"
+dpi = "0.1"
+http = "1"
+url = "2"
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["auto-color"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = "debuginfo"

@@ -99,6 +99,7 @@ fn budget_with(max_pages: u32, page_size: u32) -> WorkBudget {
         page_size,
         max_pages,
         deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        secondary_folder_secs: None,
     }
 }
 
@@ -601,6 +602,7 @@ async fn partial_window_does_not_sweep_older_messages() {
                     uidvalidity: 1,
                     uidnext: 51,
                     exists: 50,
+                    highest_modseq: None,
                 },
             )]),
             messages: HashMap::from([(

@@ -1,0 +1,50 @@
+[package]
+name = "pige_render"
+version.workspace = true
+edition = "2024"
+description = "Pluggable HTML-mail renderers (Blitz, Servo) that paint sanitized HTML to an RGBA page"
+
+[features]
+default = []
+# Blitz: Stylo CSS + Taffy layout + Parley text, rasterised on the CPU with
+# vello_cpu. Pure Rust; builds for Android.
+blitz = [
+    "dep:blitz-dom",
+    "dep:blitz-html",
+    "dep:blitz-paint",
+    "dep:blitz-traits",
+    "dep:anyrender",
+    "dep:anyrender_vello_cpu",
+    "dep:kurbo",
+    "dep:peniko",
+    "dep:fontique",
+]
+# Servo: the full browser engine, run as the separate `pige-servo-helper`
+# process (rust/servo_helper, its own workspace: Servo's dependencies cannot
+# share pige's Cargo.lock). This feature only adds the client; it has no
+# dependencies. Desktop only.
+servo = []
+
+[dependencies]
+log = "0.4"
+thiserror = "2"
+
+# Blitz is beta: versions are pinned exactly.
+blitz-dom = { version = "=0.3.0-beta.8", features = ["floats"], optional = true }
+blitz-html = { version = "=0.3.0-beta.8", optional = true }
+blitz-paint = { version = "=0.3.0-beta.8", optional = true }
+blitz-traits = { version = "=0.3.0-beta.8", optional = true }
+anyrender = { version = "0.16", optional = true }
+anyrender_vello_cpu = { version = "0.20", optional = true }
+kurbo = { version = "0.13", optional = true }
+peniko = { version = "0.6", optional = true }
+# dlopen fontconfig at runtime so building needs no fontconfig-devel.
+fontique = { version = "0.14", features = ["fontconfig-dlopen"], optional = true }
+
+
+[dev-dependencies]
+png = "0.18"
+
+[[example]]
+name = "servo_render"
+required-features = ["servo"]

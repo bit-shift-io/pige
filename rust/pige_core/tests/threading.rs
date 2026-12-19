@@ -426,6 +426,7 @@ async fn sync_merges_bridged_threads_and_updates_every_message() {
                 uidvalidity: 1,
                 uidnext: 3,
                 exists: 2,
+                highest_modseq: None,
             },
         )]),
         ..FakeTransport::default()
@@ -464,6 +465,7 @@ async fn sync_merges_bridged_threads_and_updates_every_message() {
             uidvalidity: 1,
             uidnext: 4,
             exists: 3,
+            highest_modseq: None,
         },
     );
 
@@ -576,6 +578,7 @@ fn sync_transport(message_id: &str, date: i64) -> FakeTransport {
                 uidvalidity: 1,
                 uidnext: 2,
                 exists: 1,
+                highest_modseq: None,
             },
         )]),
         ..FakeTransport::default()
@@ -693,6 +696,7 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
                     uidvalidity: 1,
                     uidnext: 3,
                     exists: 2,
+                    highest_modseq: None,
                 },
             )]),
             bodies: HashMap::from([("INBOX".to_string(), HashMap::from([(Uid(2), raw)]))]),

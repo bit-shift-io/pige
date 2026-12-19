@@ -12,8 +12,8 @@ use crate::transport::{SendError, SmtpSender};
 
 pub use compose::{
     ComposeError, build_mime, build_mime_for_draft, build_mime_with_parts,
-    build_mime_with_parts_for_api, forward_message, forward_subject, quote_body, raw_message_id,
-    reply_message, reply_subject,
+    build_mime_with_parts_for_api, forward_message, forward_subject, mailto_message, quote_body,
+    raw_message_id, reply_all_message, reply_message, reply_subject,
 };
 pub use draft_sync::{DraftPullReport, flush_draft_pushes, pull_drafts, push_draft};
 pub use outbox::{

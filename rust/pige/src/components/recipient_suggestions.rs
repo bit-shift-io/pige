@@ -53,16 +53,16 @@ pub fn should_intercept_key(focused: bool) -> bool {
     focused
 }
 
-/// The recipient field plus the caret adapter.
+/// The bare recipient input plus the caret adapter. `placeholder` shows
+/// while it is empty.
 pub fn recipient_field<'a>(
-    label: &str,
+    placeholder: &str,
     value: &'a str,
     on_input: impl Fn(String) -> Message + 'a,
     on_caret: impl Fn(usize) -> Message + 'a,
     navigation: Option<SuggestionNavigation>,
 ) -> Element<'a, Message> {
     let palette = theme::active();
-    let label_style = palette.role(TextRole::LabelMedium);
     let value_style = palette.role(TextRole::BodyLarge);
 
     // The input's `on_input` runs inside the widget update with the freshly
@@ -70,7 +70,7 @@ pub fn recipient_field<'a>(
     // same value even when Iced's widget copy is one frame behind the view.
     let latest_input = Rc::new(RefCell::new(None));
     let latest_for_input = Rc::clone(&latest_input);
-    let input = text_input(label, value)
+    let input = text_input(placeholder, value)
         .on_input(move |value: String| {
             *latest_for_input.borrow_mut() = Some(value.clone());
             on_input(value)
@@ -89,14 +89,8 @@ pub fn recipient_field<'a>(
         navigation,
     };
 
-    column![
-        styled_text(label, label_style, palette.on_surface_variant),
-        container(Element::new(field))
-            .center_y(palette.metrics.field_height - label_style.line_height)
-            .width(Fill),
-    ]
-    .width(Fill)
-    .into()
+    // Compose puts it in a labelled line, which draws the label and underline.
+    Element::new(field)
 }
 
 /// Display the core's local results under the active recipient field. Both

@@ -151,7 +151,7 @@ pub async fn set_read(thread: &ThreadId, read: bool) -> Result<ModelSnapshot, St
 
     match result {
         Ok(result) => {
-            let outcome = reconcile_read(&prepared, &result);
+            let outcome = reconcile_read(&prepared, &result, read);
             let _ = prepared.sender.send(CoreEvent::SnapshotChanged);
             outcome.map(|()| snapshot())
         }
@@ -161,6 +161,131 @@ pub async fn set_read(thread: &ThreadId, read: bool) -> Result<ModelSnapshot, St
             Err(error)
         }
     }
+}
+
+/// Targets per provider request when marking a whole folder read, so one
+/// request never names thousands of messages.
+const MARK_ALL_READ_CHUNK: usize = 500;
+
+/// Mark every unread message in the current view read: the selected folder,
+/// or every account's Inbox when the merged inbox is shown. Messages are
+/// marked read locally at once; each provider request is then reconciled like
+/// [`set_read`], so a rejected item is rolled back and reported.
+pub async fn mark_all_read() -> Result<ModelSnapshot, String> {
+    let batches = {
+        let guard = lock_state();
+        let state = guard.as_ref().ok_or_else(not_initialized_message)?;
+        prepare_mark_all_read(state)?
+    };
+    if batches.is_empty() {
+        return Ok(snapshot());
+    }
+
+    // Optimistic local change for everything at once.
+    {
+        let mut guard = lock_state();
+        let state = guard.as_mut().ok_or_else(not_initialized_message)?;
+        for prepared in &batches {
+            for message in &prepared.messages {
+                let mut flags = message.flags;
+                flags.seen = true;
+                state
+                    .store
+                    .set_flags(&message.id, &flags)
+                    .map_err(|error| format!("set flags: {error}"))?;
+            }
+        }
+        if let Some(detail) = state.selected_conversation.as_mut() {
+            for summary in &mut detail.messages {
+                if batches
+                    .iter()
+                    .any(|prepared| prepared.messages.iter().any(|m| m.id == summary.id))
+                {
+                    summary.flags.seen = true;
+                }
+            }
+        }
+    }
+    if let Some(first) = batches.first() {
+        let _ = first.sender.send(CoreEvent::SnapshotChanged);
+    }
+
+    let mut failure = None;
+    for prepared in &batches {
+        let outcome = match run_mutation(prepared, MutationAction::SetRead(true)).await {
+            Ok(result) => reconcile_read(prepared, &result, true),
+            Err(error) => {
+                rollback_read(prepared);
+                Err(error)
+            }
+        };
+        let _ = prepared.sender.send(CoreEvent::SnapshotChanged);
+        if let Err(error) = outcome {
+            failure.get_or_insert(error);
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(snapshot()),
+    }
+}
+
+/// Resolve the folders "Mark all read" acts on and split their unread
+/// messages into provider-sized batches. Messages the provider cannot name
+/// (not yet synced) are skipped rather than failing the whole action.
+fn prepare_mark_all_read(state: &AppState) -> Result<Vec<Prepared>, String> {
+    let accounts = state
+        .store
+        .accounts()
+        .map_err(|error| format!("read accounts: {error}"))?;
+    let mut targets: Vec<(Account, Folder)> = Vec::new();
+    for account in accounts {
+        let folders = state
+            .store
+            .folders(&account.id)
+            .map_err(|error| format!("read folders: {error}"))?;
+        let folder = match &state.selected_folder {
+            Some(selected) => folders.into_iter().find(|folder| &folder.id == selected),
+            None => folders
+                .into_iter()
+                .find(|folder| folder.kind == FolderKind::Inbox),
+        };
+        if let Some(folder) = folder {
+            targets.push((account, folder));
+        }
+    }
+
+    let mut batches = Vec::new();
+    for (account, folder) in targets {
+        let unread = state
+            .store
+            .unread_messages_in_folder(&folder.id)
+            .map_err(|error| format!("read unread messages: {error}"))?;
+        let named: Vec<(StoredMessage, RemoteMessageId)> = unread
+            .into_iter()
+            .filter_map(|message| {
+                let remote = state.store.remote_message(&account.id, &message.id).ok()?;
+                Some((message, remote))
+            })
+            .collect();
+        for chunk in named.chunks(MARK_ALL_READ_CHUNK) {
+            let ctx = state
+                .sessions
+                .context(&account.id, INTERACTIVE_TIMEOUT)
+                .map_err(|_| not_initialized_message())?;
+            batches.push(Prepared {
+                account: account.clone(),
+                folder: folder.clone(),
+                messages: chunk.iter().map(|(message, _)| message.clone()).collect(),
+                remote_ids: chunk.iter().map(|(_, remote)| remote.clone()).collect(),
+                config: state.config.clone(),
+                scheduler: state.scheduler.clone(),
+                ctx,
+                sender: state.events.clone(),
+            });
+        }
+    }
+    Ok(batches)
 }
 
 /// Move the conversation to `dest`. The provider adapter chooses the correct
@@ -332,7 +457,8 @@ fn reconcile_removal(
     let mut failure: Option<String> = None;
     for item in &result.items {
         match &item.outcome {
-            MutationOutcome::Applied => {}
+            // Undo a membership a concurrent sync page restored mid-flight.
+            MutationOutcome::Applied => confirm_removal_one(prepared, &item.message),
             MutationOutcome::Rejected(error) => {
                 rollback_message(prepared, &item.message);
                 failure.get_or_insert_with(|| error.safe_message.clone());
@@ -355,11 +481,15 @@ fn reconcile_removal(
 fn reconcile_read(
     prepared: &Prepared,
     result: &crate::providers::MutationResult,
+    read: bool,
 ) -> Result<(), String> {
     let mut failure: Option<String> = None;
     for item in &result.items {
         match &item.outcome {
-            MutationOutcome::Applied => {}
+            // A sync page committed while the request was in flight may have
+            // written the server's earlier flags over the optimistic change;
+            // the server has now confirmed it, so restore it.
+            MutationOutcome::Applied => confirm_read_one(prepared, &item.message, read),
             MutationOutcome::Rejected(error) => {
                 rollback_read_one(prepared, &item.message);
                 failure.get_or_insert_with(|| error.safe_message.clone());
@@ -407,29 +537,49 @@ fn prepare(state: &AppState, thread: &ThreadId) -> Result<Prepared, String> {
         return Err(format!("unknown conversation {thread}"));
     };
     let account = find_account(&state.store, &first.account_id)?;
-    let folder_id = current_folder_id(state, &account.id)?;
-    let folder = state
+    let folders = state
         .store
         .folders(&account.id)
-        .map_err(|error| format!("read folders: {error}"))?
+        .map_err(|error| format!("read folders: {error}"))?;
+    let memberships: Vec<(StoredMessage, Vec<FolderId>)> = messages
+        .into_iter()
+        .map(|message| {
+            let held = state
+                .store
+                .message_memberships(&message.id)
+                .unwrap_or_default();
+            (message, held)
+        })
+        .collect();
+    let count_in = |folder: &FolderId| {
+        memberships
+            .iter()
+            .filter(|(_, held)| held.contains(folder))
+            .count()
+    };
+    // Act in the folder being viewed when the thread is there. A thread
+    // opened from search or another view may not be: then use the folder
+    // that holds most of it, preferring the Inbox.
+    let preferred = current_folder_id(state, &account.id).ok();
+    let folder_id = preferred
+        .filter(|folder| count_in(folder) > 0)
+        .or_else(|| {
+            folders
+                .iter()
+                .filter(|folder| count_in(&folder.id) > 0)
+                .max_by_key(|folder| (count_in(&folder.id), folder.kind == FolderKind::Inbox))
+                .map(|folder| folder.id.clone())
+        })
+        .ok_or_else(|| format!("conversation {thread} is not in any synced folder"))?;
+    let folder = folders
         .into_iter()
         .find(|candidate| candidate.id == folder_id)
         .ok_or_else(|| "conversation folder missing".to_string())?;
-    let messages: Vec<StoredMessage> = messages
+    let messages: Vec<StoredMessage> = memberships
         .into_iter()
-        .filter(|message| {
-            state
-                .store
-                .message_memberships(&message.id)
-                .map(|memberships| memberships.contains(&folder_id))
-                .unwrap_or(false)
-        })
+        .filter(|(_, held)| held.contains(&folder_id))
+        .map(|(message, _)| message)
         .collect();
-    if messages.is_empty() {
-        return Err(format!(
-            "conversation {thread} has no messages in the current folder"
-        ));
-    }
     let remote_ids: Vec<RemoteMessageId> = messages
         .iter()
         .map(|message| {
@@ -572,6 +722,45 @@ fn rollback_read(prepared: &Prepared) {
 }
 
 /// Restore one message's flags when its remote read change did not apply.
+fn confirm_removal_one(prepared: &Prepared, remote: &RemoteMessageId) {
+    let Some(id) = local_id(prepared, remote) else {
+        return;
+    };
+    let mut guard = lock_state();
+    let Some(state) = guard.as_mut() else { return };
+    let still_there = state
+        .store
+        .message_memberships(id)
+        .is_ok_and(|held| held.contains(&prepared.folder.id));
+    if still_there && let Err(error) = state.store.remove_membership(id, &prepared.folder.id) {
+        log::error!("remove confirmed membership for {id}: {error}");
+    }
+}
+
+fn confirm_read_one(prepared: &Prepared, remote: &RemoteMessageId, read: bool) {
+    let Some(id) = local_id(prepared, remote) else {
+        return;
+    };
+    let mut guard = lock_state();
+    let Some(state) = guard.as_mut() else { return };
+    let Ok(Some(current)) = state.store.message(id) else {
+        return;
+    };
+    if current.flags.seen == read {
+        return;
+    }
+    let mut flags = current.flags;
+    flags.seen = read;
+    if let Err(error) = state.store.set_flags(id, &flags) {
+        log::error!("restore confirmed flags for {id}: {error}");
+    }
+    if let Some(detail) = state.selected_conversation.as_mut()
+        && let Some(summary) = detail.messages.iter_mut().find(|summary| &summary.id == id)
+    {
+        summary.flags.seen = read;
+    }
+}
+
 fn rollback_read_one(prepared: &Prepared, remote: &RemoteMessageId) {
     let Some(id) = local_id(prepared, remote) else {
         return;

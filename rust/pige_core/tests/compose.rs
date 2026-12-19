@@ -123,7 +123,9 @@ fn quote_body_prefixes_each_line_and_names_the_sender() {
 
     assert!(quote.starts_with("On "));
     assert!(quote.contains("Ada Lovelace wrote:"));
-    assert_eq!(lines[0], "On 2026-03-08 09:00 UTC, Ada Lovelace wrote:");
+    // The attribution uses the machine's local zone.
+    assert!(lines[0].starts_with("On 2026-03-0"), "{}", lines[0]);
+    assert!(lines[0].ends_with(", Ada Lovelace wrote:"), "{}", lines[0]);
     assert_eq!(lines[1], "> line one");
     assert_eq!(lines[2], "> line two");
 }

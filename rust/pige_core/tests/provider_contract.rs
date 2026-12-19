@@ -153,6 +153,7 @@ async fn cursor_is_not_interpreted_by_registry() {
             SyncRequest {
                 cursor: Some(cursor.clone()),
                 initial_limit: 25,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -347,6 +348,7 @@ impl ImapHarness {
                     uidvalidity: 1,
                     uidnext: 2,
                     exists: 1,
+                    highest_modseq: None,
                 },
             ),
             (
@@ -355,6 +357,7 @@ impl ImapHarness {
                     uidvalidity: 1,
                     uidnext: 1,
                     exists: 0,
+                    highest_modseq: None,
                 },
             ),
         ]

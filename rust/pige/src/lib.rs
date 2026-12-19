@@ -6,6 +6,7 @@
 pub mod app;
 pub mod components;
 pub mod fonts;
+pub mod html_render;
 pub mod html_view;
 pub mod icons;
 #[cfg(target_os = "android")]
@@ -20,7 +21,10 @@ pub mod theme;
 pub mod update;
 pub mod view;
 
-pub use app::{App, SectionView, avatar_color, format_list_date, initials, row_view, sections};
+pub use app::{
+    App, SectionView, avatar_color, format_full_date, format_list_date, initials, row_view,
+    sections,
+};
 pub use layout::{Breakpoint, Panes, panes};
 pub use message::Message;
 

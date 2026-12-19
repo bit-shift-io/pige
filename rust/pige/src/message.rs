@@ -11,7 +11,7 @@ use pige_core::auth::AuthProgress;
 use pige_core::mail::{FolderId, MessageId, ThreadId};
 use pige_core::search::{SearchHit, SearchScope};
 use pige_core::send::OutboxId;
-use pige_core::settings::{ListStyle, Settings, ThemeMode};
+use pige_core::settings::{HtmlEngine, ListStyle, Settings, ThemeMode};
 
 use crate::screens::accounts::{AccountField, AccountMethod};
 use crate::screens::advanced::Row as AdvancedRow;
@@ -77,6 +77,11 @@ pub enum Message {
     ToggleAccount(AccountId),
     LoadOlder,
     SyncNow,
+    /// The desktop's periodic sync interval elapsed.
+    AutoSync,
+    /// A periodic sync finished. Failures are not toasted every interval; the
+    /// snapshot's status already reports them.
+    AutoSynced(Result<ModelSnapshot, String>),
     /// A user-facing sync finished; successful syncs schedule quiet prefetch.
     Synced(Result<ModelSnapshot, String>),
     AccountSynced(AccountId, Result<ModelSnapshot, String>),
@@ -174,9 +179,13 @@ pub enum Message {
     /// the number of documents written.
     AttachmentsSavedToTree(Result<usize, String>),
     Compose,
-    /// Start a reply or forward from the open conversation.
+    /// Start a reply, reply-all or forward from the open conversation.
     Reply,
+    ReplyAll,
     Forward,
+    /// Mark every unread message in the current folder (or every Inbox in the
+    /// merged view) read.
+    MarkAllRead,
     /// A reply/forward prefill or a saved draft arrived from the API. The
     /// origin names the pane that asked for it, so closing the composer
     /// returns there.
@@ -218,6 +227,8 @@ pub enum Message {
     /// The docked composer's collapse/expand chevron. Only meaningful while
     /// the composer is docked under the reader; the draft itself is untouched.
     ComposeCollapseToggled,
+    /// Reveal the Cc and Bcc lines in the composer.
+    ComposeShowCcBcc,
     /// The split divider was pressed: a drag is active until Released.
     ComposeDividerGrabbed,
     /// The drag overlay reported a cursor y (reader-column coordinates).
@@ -278,6 +289,26 @@ pub enum Message {
     SettingsThemeChanged(ThemeMode),
     /// The message list presentation changed.
     SettingsListStyleChanged(ListStyle),
+    SettingsHtmlEngineChanged(HtmlEngine),
+    /// The window system's device pixels per logical point.
+    WindowScale(f32),
+    /// A rendered HTML page finished (or failed) for this key.
+    HtmlRendered(
+        crate::html_render::HtmlKey,
+        Result<Option<crate::html_render::HtmlOutcome>, String>,
+    ),
+    /// A tap on a rendered page, in page (CSS px) coordinates.
+    HtmlTap(pige_render::PageId, f32, f32),
+    /// Switch one message between the rendered and simplified views.
+    HtmlToggleSimplified(MessageId),
+    /// Load remote images for one message's rendered view.
+    HtmlLoadRemote(MessageId),
+    /// The open-delay elapsed for a thread; mark it read if still open.
+    MarkOpenedRead(ThreadId),
+    /// Download an earlier message's body in the open conversation.
+    LoadBody(MessageId),
+    /// A key press no widget consumed (desktop shortcuts).
+    Shortcut(iced::keyboard::Key, iced::keyboard::Modifiers),
     /// Persist the edited settings and reschedule background sync.
     SettingsSave,
     /// The save finished, off the UI thread.

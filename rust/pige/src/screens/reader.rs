@@ -199,6 +199,11 @@ fn primary_actions(app: &App) -> Vec<ReaderAction> {
         message: Message::Reply,
     });
     actions.push(ReaderAction {
+        icon: icons::REPLY_ALL,
+        label: "Reply all",
+        message: Message::ReplyAll,
+    });
+    actions.push(ReaderAction {
         icon: icons::FORWARD,
         label: "Forward",
         message: Message::Forward,
@@ -453,10 +458,42 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
                     .padding(palette.space.lg),
             );
         }
-        ReaderBody::Document => {
+        ReaderBody::Document => match app.html_view(&latest.id) {
+            crate::html_render::HtmlView::Pending => {
+                content = content.push(
+                    container(components::spinner(app.spin_phase as f32))
+                        .center_x(Fill)
+                        .padding(palette.space.lg),
+                );
+            }
+            crate::html_render::HtmlView::Page(outcome) => {
+                content = content.push(rendered_page_bar(latest, outcome));
+                content = content.push(
+                    container(crate::components::html_page::html_page(
+                        outcome.page.clone(),
+                        Message::HtmlTap,
+                    ))
+                    .width(Fill)
+                    .padding([palette.space.xs, palette.space.lg]),
+                );
+                if outcome.page.truncated {
+                    content = content.push(
+                        container(components::styled_text(
+                            "This message is very long; the rest is shown in the simplified view.",
+                            palette.role(TextRole::LabelMedium),
+                            palette.on_surface_variant,
+                        ))
+                        .padding([palette.space.xs, palette.space.lg]),
+                    );
+                }
+            }
+            crate::html_render::HtmlView::Simplified => {
             let Some(MessageBody::Document(document)) = &latest.body else {
                 unreachable!()
             };
+            if let Some(bar) = simplified_bar(app, latest) {
+                content = content.push(bar);
+            }
             let rendered = html_view::render_document(document, Message::OpenUrl);
             let mut body = column![].spacing(palette.space.xs).width(Fill);
             for element in rendered {
@@ -467,7 +504,8 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
                     .width(Fill)
                     .padding([palette.space.xs, palette.space.lg]),
             );
-        }
+            }
+        },
         ReaderBody::TooLarge => {
             content = content.push(
                 container(components::styled_text(
@@ -521,6 +559,76 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
     components::scroller(content)
 }
 
+/// The strip above a rendered page: remote-image opt-in and the switch to
+/// the simplified view.
+fn rendered_page_bar<'a>(
+    latest: &'a MessageSummary,
+    outcome: &'a crate::html_render::HtmlOutcome,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let mut bar = row![].spacing(palette.space.sm).align_y(Alignment::Center);
+    if outcome.remote_images > 0 && !outcome.remote_loaded {
+        let note = if pige_core::api::render::remote_images_supported() {
+            format!("{} remote images blocked", outcome.remote_images)
+        } else {
+            format!("{} remote images not loaded", outcome.remote_images)
+        };
+        bar = bar.push(components::styled_text(
+            note,
+            palette.role(TextRole::LabelMedium),
+            palette.on_surface_variant,
+        ));
+        if pige_core::api::render::remote_images_supported() {
+            bar = bar.push(components::chip(
+                "Load images",
+                false,
+                Message::HtmlLoadRemote(latest.id.clone()),
+            ));
+        }
+    }
+    bar = bar.push(space::horizontal());
+    bar = bar.push(components::chip(
+        "Simplified view",
+        false,
+        Message::HtmlToggleSimplified(latest.id.clone()),
+    ));
+    container(bar)
+        .width(Fill)
+        .padding([palette.space.xs, palette.space.lg])
+        .into()
+}
+
+/// The strip above the simplified view, when the user switched away from a
+/// rendering engine or the engine failed.
+fn simplified_bar<'a>(app: &'a App, latest: &'a MessageSummary) -> Option<Element<'a, Message>> {
+    crate::html_render::engine_for(app.settings.html_engine)?;
+    let palette = theme::active();
+    let failure = app.html_failure(&latest.id);
+    if !app.html.simplified.contains(&latest.id) && failure.is_none() {
+        return None;
+    }
+    let mut bar = row![].spacing(palette.space.sm).align_y(Alignment::Center);
+    if let Some(reason) = failure {
+        bar = bar.push(components::styled_text(
+            format!("Could not render this message: {reason}"),
+            palette.role(TextRole::LabelMedium),
+            palette.on_surface_variant,
+        ));
+    }
+    bar = bar.push(space::horizontal());
+    bar = bar.push(components::chip(
+        if failure.is_some() { "Try again" } else { "Original view" },
+        false,
+        Message::HtmlToggleSimplified(latest.id.clone()),
+    ));
+    Some(
+        container(bar)
+            .width(Fill)
+            .padding([palette.space.xs, palette.space.lg])
+            .into(),
+    )
+}
+
 /// Subject line plus the newest message's sender summary.
 fn header<'a>(detail: &'a ConversationDetail) -> Element<'a, Message> {
     let palette = theme::active();
@@ -557,6 +665,14 @@ fn header<'a>(detail: &'a ConversationDetail) -> Element<'a, Message> {
         if !latest.to.is_empty() {
             meta = meta.push(components::styled_text(
                 format!("To {}", latest.to),
+                palette.role(TextRole::BodySmall),
+                palette.on_surface_variant,
+            ));
+        }
+        let date = crate::format_full_date(latest.date);
+        if !date.is_empty() {
+            meta = meta.push(components::styled_text(
+                date,
                 palette.role(TextRole::BodySmall),
                 palette.on_surface_variant,
             ));
@@ -638,7 +754,7 @@ fn earlier_messages<'a>(detail: &'a ConversationDetail, app: &'a App) -> Element
 
 /// One earlier message inside the expanded section: sender, date, and its
 /// cached body. A body that was never downloaded shows the snippet plus a short
-/// "Not downloaded" label rather than a blank or dead control.
+/// "Load message" action rather than a blank or dead control.
 fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     let palette = theme::active();
     let sender = if message.sender.trim().is_empty() {
@@ -646,7 +762,7 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     } else {
         message.sender.clone()
     };
-    let date = crate::format_list_date(now_unix(), message.date);
+    let date = crate::format_full_date(message.date);
 
     let mut meta = row![].spacing(palette.space.sm).align_y(Alignment::Center);
     meta = meta.push(components::styled_text(
@@ -665,7 +781,13 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     let mut card = column![].spacing(palette.space.xs).width(Fill);
     card = card.push(meta);
     match &message.body {
-        Some(MessageBody::Loading) => {}
+        Some(MessageBody::Loading) => {
+            card = card.push(components::styled_text(
+                "Downloading…",
+                palette.role(TextRole::LabelSmall),
+                palette.on_surface_variant,
+            ));
+        }
         Some(MessageBody::Document(document)) => {
             let rendered = html_view::render_document(document, Message::OpenUrl);
             let mut body = column![].spacing(palette.space.xs).width(Fill);
@@ -673,6 +795,9 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
                 body = body.push(element);
             }
             card = card.push(body);
+            if !message.attachments.is_empty() {
+                card = card.push(attachment_chips(message));
+            }
         }
         Some(MessageBody::TooLarge) => {
             card = card.push(components::styled_text(
@@ -687,6 +812,11 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
                 palette.role(TextRole::BodySmall),
                 palette.on_surface_variant,
             ));
+            card = card.push(components::button(
+                "Try again",
+                ButtonVariant::Text,
+                Message::LoadBody(message.id.clone()),
+            ));
         }
         None => {
             if !message.snippet.trim().is_empty() {
@@ -696,10 +826,10 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
                     palette.on_surface_variant,
                 ));
             }
-            card = card.push(components::styled_text(
-                "Not downloaded",
-                palette.role(TextRole::LabelSmall),
-                palette.on_surface_variant,
+            card = card.push(components::button(
+                "Load message",
+                ButtonVariant::Text,
+                Message::LoadBody(message.id.clone()),
             ));
         }
     }
@@ -715,12 +845,6 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
         .into()
 }
 
-/// Unix seconds, UTC, for the earlier-message date labels.
-fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_secs() as i64)
-}
 
 #[cfg(test)]
 mod tests {

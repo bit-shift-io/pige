@@ -87,7 +87,7 @@ fn open_store(dir: &TempDir) -> Store {
 }
 
 #[test]
-fn prefetch_candidates_are_inbox_newest_uncached_unread_first() {
+fn prefetch_candidates_are_inbox_uncached_newest_first() {
     use pige_core::store::Body;
     let dir = TempDir::new().unwrap();
     let store = open_store(&dir);
@@ -111,6 +111,10 @@ fn prefetch_candidates_are_inbox_newest_uncached_unread_first() {
         if uid == 7 {
             m.thread_id = ThreadId("thread-8".into());
         }
+        // A reply kept in Sent belongs to an Inbox conversation.
+        if uid == 9 {
+            m.thread_id = ThreadId("thread-2".into());
+        }
         store.upsert_message(&m).unwrap();
     }
     for uid in [5, 8] {
@@ -129,17 +133,29 @@ fn prefetch_candidates_are_inbox_newest_uncached_unread_first() {
         .unwrap();
     let candidates = store.prefetch_candidates(10 * 1024 * 1024, 50).unwrap();
     assert_eq!(
-        candidates.iter().map(|c| c.uid.0).collect::<Vec<_>>(),
-        vec![1, 3, 2]
+        candidates
+            .iter()
+            .map(|c| c.message_id.0.as_str())
+            .collect::<Vec<_>>(),
+        // Older thread members (7, under a cached 8) and a Sent reply in an
+        // Inbox thread (9) count; cached (5, 8), unreadable (6) and oversize
+        // (4) do not.
+        vec![
+            "message-9",
+            "message-7",
+            "message-3",
+            "message-2",
+            "message-1"
+        ]
     );
     assert_eq!(
         store
             .prefetch_candidates(10 * 1024 * 1024, 2)
             .unwrap()
             .iter()
-            .map(|c| c.uid.0)
+            .map(|c| c.message_id.0.clone())
             .collect::<Vec<_>>(),
-        vec![1, 3]
+        vec!["message-9", "message-7"]
     );
 }
 

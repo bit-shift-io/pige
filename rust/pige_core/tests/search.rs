@@ -318,11 +318,12 @@ fn search_returns_one_newest_hit_per_thread_and_respects_limit() {
 
 #[test]
 fn fts_query_escapes_operators() {
-    assert_eq!(fts_query("foo\" OR *"), "\"foo\" \"OR\"");
-    assert_eq!(fts_query("hello   world"), "\"hello\" \"world\"");
+    assert_eq!(fts_query("foo\" OR *"), "\"foo\"* \"OR\"*");
+    assert_eq!(fts_query("hello   world"), "\"hello\"* \"world\"*");
     assert_eq!(fts_query(""), "");
     assert_eq!(fts_query("  * \" ( )  "), "");
-    assert_eq!(fts_query("col:value"), "\"colvalue\"");
+    assert_eq!(fts_query("col:value"), "\"colvalue\"*");
+    assert_eq!(fts_query("- ."), "");
 }
 
 #[test]

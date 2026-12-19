@@ -41,11 +41,16 @@ pub fn search(
 /// Turn a user query into a safe FTS5 MATCH expression.
 ///
 /// Terms split on whitespace, FTS operator punctuation is removed, and each
-/// surviving term is wrapped in double quotes. FTS5 treats adjacent phrases as
-/// an implicit AND, so the terms combine conjunctively without any user text
-/// escaping into the query grammar. Quoting also makes words such as `OR`
-/// literal text rather than boolean operators. An input with no usable term
-/// produces an empty string, which callers treat as "no hits".
+/// surviving term is wrapped in double quotes and followed by FTS5's prefix
+/// marker (`"term"*`), so a half-typed word such as `invo` already finds
+/// `invoice`. FTS5 treats adjacent phrases as an implicit AND, so the terms
+/// combine conjunctively without any user text escaping into the query
+/// grammar: the only characters that could end the quoted string (`"`) are
+/// stripped, and the `*` is emitted by us outside the quotes. Quoting also
+/// makes words such as `OR` literal text rather than boolean operators. Terms
+/// without any letter or digit would tokenize to nothing and are dropped. An
+/// input with no usable term produces an empty string, which callers treat as
+/// "no hits".
 pub fn fts_query(input: &str) -> String {
     input
         .split_whitespace()
@@ -54,7 +59,10 @@ pub fn fts_query(input: &str) -> String {
                 .chars()
                 .filter(|character| !matches!(character, '"' | '*' | '(' | ')' | ':' | '^'))
                 .collect();
-            (!cleaned.is_empty()).then(|| format!("\"{cleaned}\""))
+            cleaned
+                .chars()
+                .any(char::is_alphanumeric)
+                .then(|| format!("\"{cleaned}\"*"))
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -65,10 +73,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn query_terms_are_quoted_and_joined() {
-        assert_eq!(fts_query("foo\" OR *"), "\"foo\" \"OR\"");
-        assert_eq!(fts_query("  alpha   beta "), "\"alpha\" \"beta\"");
+    fn query_terms_are_quoted_prefixed_and_joined() {
+        assert_eq!(fts_query("foo\" OR *"), "\"foo\"* \"OR\"*");
+        assert_eq!(fts_query("  alpha   beta "), "\"alpha\"* \"beta\"*");
         assert_eq!(fts_query(""), "");
         assert_eq!(fts_query("* ( ) ^"), "");
+        assert_eq!(fts_query("- -- ."), "");
+        assert_eq!(fts_query("invo"), "\"invo\"*");
     }
 }

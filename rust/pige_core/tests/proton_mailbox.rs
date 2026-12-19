@@ -506,6 +506,7 @@ async fn drive_sync_from(
                 SyncRequest {
                     cursor: cursor.clone(),
                     initial_limit,
+                    secondary_folder_secs: None,
                 },
                 ctx,
             )
@@ -534,6 +535,7 @@ async fn first_page_error(
                 SyncRequest {
                     cursor: cursor.clone(),
                     initial_limit: 10,
+                    secondary_folder_secs: None,
                 },
                 ctx,
             )
@@ -697,6 +699,7 @@ async fn folder_and_labels_share_message_content() {
             SyncRequest {
                 cursor: Some(checkpoint),
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -843,6 +846,7 @@ async fn more_events_page_commits_only_complete_cursor() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -853,6 +857,7 @@ async fn more_events_page_commits_only_complete_cursor() {
             SyncRequest {
                 cursor: Some(first.checkpoint.clone()),
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -875,6 +880,7 @@ async fn more_events_page_commits_only_complete_cursor() {
             SyncRequest {
                 cursor: Some(more.checkpoint.clone()),
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -924,6 +930,7 @@ async fn event_reset_resnapshots_without_losing_cache() {
             SyncRequest {
                 cursor: Some(checkpoint),
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -945,6 +952,7 @@ async fn event_reset_resnapshots_without_losing_cache() {
             SyncRequest {
                 cursor: Some(reset.checkpoint.clone()),
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -1090,6 +1098,7 @@ async fn live_added_message_is_not_historical_notification() {
             SyncRequest {
                 cursor: Some(checkpoint),
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -1387,6 +1396,7 @@ async fn snapshot_paging_churn_does_not_skip_messages() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 2,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -1414,6 +1424,7 @@ async fn snapshot_paging_churn_does_not_skip_messages() {
                 SyncRequest {
                     cursor: Some(next_cursor),
                     initial_limit: 2,
+                    secondary_folder_secs: None,
                 },
                 &ctx,
             )
@@ -1459,6 +1470,7 @@ async fn snapshot_final_page_churn_does_not_skip_messages() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 2,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -1487,6 +1499,7 @@ async fn snapshot_final_page_churn_does_not_skip_messages() {
                 SyncRequest {
                     cursor: Some(next_cursor),
                     initial_limit: 2,
+                    secondary_folder_secs: None,
                 },
                 &ctx,
             )
@@ -1789,6 +1802,7 @@ async fn snapshot_page_size_is_pinned_in_the_cursor() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 2,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -1799,6 +1813,7 @@ async fn snapshot_page_size_is_pinned_in_the_cursor() {
             SyncRequest {
                 cursor: Some(first.checkpoint),
                 initial_limit: 5,
+                secondary_folder_secs: None,
             },
             &ctx,
         )
@@ -1893,6 +1908,7 @@ async fn label_deleted_ahead_of_cursor_does_not_skip_or_retire() {
                 SyncRequest {
                     cursor: cursor.clone(),
                     initial_limit: 10,
+                    secondary_folder_secs: None,
                 },
                 &ctx,
             )
@@ -2010,6 +2026,7 @@ async fn hung_listing_page_is_bounded_by_context_deadline() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         ),

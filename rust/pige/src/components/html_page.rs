@@ -1,0 +1,395 @@
+//! A page painted by an HTML engine (`pige_render`), shown as image tiles.
+//!
+//! The page is drawn at its CSS size, scaled down to fit when the pane is
+//! narrower than the width it was laid out for. Pinch (or Ctrl+wheel) zooms
+//! in; a page zoomed wider than the pane pans sideways with one finger or a
+//! horizontal scroll. A tap or click that does not move becomes a
+//! [`Message`] carrying the point in page coordinates; the reader resolves it
+//! to a link off the UI thread. Known link boxes show a pointer cursor.
+
+use std::sync::Arc;
+
+use iced::advanced::image;
+use iced::advanced::widget::{Tree, tree};
+use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, renderer};
+use iced::{Element, Event, Length, Point, Rectangle, Size, touch};
+
+use crate::Message;
+
+/// Rows per tile in device pixels; textures stay well under GPU limits.
+const TILE_ROWS: u32 = 2048;
+/// Movement, in logical points, beyond which a press is a drag, not a tap.
+const TAP_SLOP: f32 = 8.0;
+
+/// One horizontal strip of the page.
+#[derive(Debug, Clone)]
+pub struct Tile {
+    pub handle: image::Handle,
+    /// Top edge and height in CSS pixels.
+    pub top: f32,
+    pub height: f32,
+}
+
+/// A rendered page ready to draw.
+#[derive(Debug)]
+pub struct PageImage {
+    pub id: pige_render::PageId,
+    pub css_width: f32,
+    pub css_height: f32,
+    pub tiles: Vec<Tile>,
+    pub links: Vec<pige_render::LinkArea>,
+    pub truncated: bool,
+}
+
+impl PageImage {
+    /// Split a rendered page into GPU-sized tiles.
+    pub fn from_page(page: pige_render::RenderedPage) -> Self {
+        let row_bytes = page.pixel_width as usize * 4;
+        let scale = page.pixel_height as f32 / page.css_height.max(1) as f32;
+        let mut tiles = Vec::new();
+        let mut row = 0;
+        while row < page.pixel_height {
+            let rows = TILE_ROWS.min(page.pixel_height - row);
+            let start = row as usize * row_bytes;
+            let end = start + rows as usize * row_bytes;
+            tiles.push(Tile {
+                handle: image::Handle::from_rgba(
+                    page.pixel_width,
+                    rows,
+                    page.rgba[start..end].to_vec(),
+                ),
+                top: row as f32 / scale,
+                height: rows as f32 / scale,
+            });
+            row += rows;
+        }
+        Self {
+            id: page.id,
+            css_width: page.css_width as f32,
+            css_height: page.css_height as f32,
+            tiles,
+            links: page.links,
+            truncated: page.truncated,
+        }
+    }
+}
+
+pub struct HtmlPage<'a> {
+    page: Arc<PageImage>,
+    on_tap: Box<dyn Fn(pige_render::PageId, f32, f32) -> Message + 'a>,
+}
+
+pub fn html_page<'a>(
+    page: Arc<PageImage>,
+    on_tap: impl Fn(pige_render::PageId, f32, f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    Element::new(HtmlPage {
+        page,
+        on_tap: Box::new(on_tap),
+    })
+}
+
+/// Largest pinch zoom, in logical points per CSS pixel.
+const MAX_ZOOM: f32 = 3.0;
+
+#[derive(Debug, Default)]
+struct State {
+    /// The page this zoom belongs to; a new page starts at fit-to-width.
+    page: Option<pige_render::PageId>,
+    pressed_at: Option<Point>,
+    /// Fingers on the page, in content coordinates.
+    fingers: Vec<(touch::Finger, Point)>,
+    pinch: Option<Pinch>,
+    /// Zoom on top of fit-to-width; 1.0 shows the whole page width.
+    user_zoom: f32,
+    /// Horizontal scroll, in logical points, of a page zoomed wider than
+    /// the pane.
+    pan_x: f32,
+    modifiers: iced::keyboard::Modifiers,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pinch {
+    distance: f32,
+    zoom: f32,
+}
+
+impl State {
+    fn user_zoom(&self) -> f32 {
+        if self.user_zoom > 0.0 { self.user_zoom } else { 1.0 }
+    }
+
+    fn finger(&mut self, id: touch::Finger, position: Point) {
+        match self.fingers.iter_mut().find(|(finger, _)| *finger == id) {
+            Some(entry) => entry.1 = position,
+            None => self.fingers.push((id, position)),
+        }
+    }
+
+    fn spread(&self) -> Option<(f32, Point)> {
+        let [(_, a), (_, b), ..] = self.fingers.as_slice() else {
+            return None;
+        };
+        Some((a.distance(*b), Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)))
+    }
+}
+
+impl HtmlPage<'_> {
+    /// Logical points per CSS pixel that fit the page to `available`.
+    fn fit(&self, available: f32) -> f32 {
+        (available / self.page.css_width.max(1.0)).min(1.0)
+    }
+
+    /// Logical points per CSS pixel with the user's zoom applied.
+    fn zoom(&self, state: &State, available: f32) -> f32 {
+        (self.fit(available) * state.user_zoom()).min(MAX_ZOOM.max(self.fit(available)))
+    }
+
+    fn max_pan(&self, state: &State, bounds: Rectangle) -> f32 {
+        (self.page.css_width * self.zoom(state, bounds.width) - bounds.width).max(0.0)
+    }
+
+    fn page_point(&self, state: &State, bounds: Rectangle, point: Point) -> (f32, f32) {
+        let zoom = self.zoom(state, bounds.width).max(f32::EPSILON);
+        (
+            (point.x - bounds.x + state.pan_x) / zoom,
+            (point.y - bounds.y) / zoom,
+        )
+    }
+
+    /// Zoom to `user_zoom`, keeping the page point under `anchor` in place
+    /// horizontally.
+    fn zoom_to(&self, state: &mut State, bounds: Rectangle, user_zoom: f32, anchor: Point) {
+        let (page_x, _) = self.page_point(state, bounds, anchor);
+        let fit = self.fit(bounds.width).max(f32::EPSILON);
+        state.user_zoom = user_zoom.clamp(1.0, (MAX_ZOOM / fit).max(1.0));
+        let zoom = self.zoom(state, bounds.width);
+        state.pan_x = (page_x * zoom - (anchor.x - bounds.x)).clamp(0.0, self.max_pan(state, bounds));
+    }
+}
+
+impl<Theme, Renderer> Widget<Message, Theme, Renderer> for HtmlPage<'_>
+where
+    Renderer: image::Renderer<Handle = image::Handle>,
+{
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let state = tree.state.downcast_mut::<State>();
+        if state.page != Some(self.page.id) {
+            *state = State {
+                page: Some(self.page.id),
+                modifiers: state.modifiers,
+                ..State::default()
+            };
+        }
+        let available = limits.max().width.max(1.0);
+        let zoom = self.zoom(state, available);
+        let width = available.min(self.page.css_width * zoom).max(1.0);
+        layout::Node::new(Size::new(width, self.page.css_height * zoom))
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<State>();
+        let bounds = layout.bounds();
+        let zoom = self.zoom(state, bounds.width);
+        let Some(clip) = bounds.intersection(viewport) else {
+            return;
+        };
+        renderer.with_layer(clip, |renderer| {
+            for tile in &self.page.tiles {
+                let rect = Rectangle {
+                    x: bounds.x - state.pan_x,
+                    y: bounds.y + tile.top * zoom,
+                    width: self.page.css_width * zoom,
+                    height: tile.height * zoom,
+                };
+                if rect.intersection(&clip).is_none() {
+                    continue;
+                }
+                renderer.draw_image(
+                    image::Image {
+                        handle: tile.handle.clone(),
+                        filter_method: image::FilterMethod::Linear,
+                        rotation: iced::Radians(0.0),
+                        border_radius: Default::default(),
+                        opacity: 1.0,
+                        snap: true,
+                    },
+                    rect,
+                    clip,
+                );
+            }
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<State>();
+        let bounds = layout.bounds();
+        // Touch events carry window coordinates; the cursor, which follows
+        // the finger being reported, is already in this widget's (scrolled)
+        // coordinates.
+        let local = |position: Point| cursor.position().unwrap_or(position);
+        match event {
+            Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
+                state.modifiers = *modifiers;
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let Some(point) = cursor.position_over(bounds) else {
+                    return;
+                };
+                let (x, y) = match *delta {
+                    mouse::ScrollDelta::Lines { x, y } => (x * 40.0, y * 40.0),
+                    mouse::ScrollDelta::Pixels { x, y } => (x, y),
+                };
+                if state.modifiers.command() {
+                    let zoom = state.user_zoom() * (1.0 + y / 400.0).clamp(0.5, 2.0);
+                    self.zoom_to(state, bounds, zoom, point);
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                    shell.capture_event();
+                } else if x != 0.0 && self.max_pan(state, bounds) > 0.0 {
+                    state.pan_x = (state.pan_x - x).clamp(0.0, self.max_pan(state, bounds));
+                    shell.request_redraw();
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                state.pressed_at = cursor.position_over(bounds);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let start = state.pressed_at.take();
+                if let (Some(start), Some(end)) = (start, cursor.position_over(bounds))
+                    && start.distance(end) <= TAP_SLOP
+                {
+                    let (x, y) = self.page_point(state, bounds, end);
+                    shell.publish((self.on_tap)(self.page.id, x, y));
+                }
+            }
+            Event::Touch(touch::Event::FingerPressed { id, position }) => {
+                let position = local(*position);
+                if !bounds.contains(position) {
+                    return;
+                }
+                state.finger(*id, position);
+                if state.fingers.len() >= 2 {
+                    // A second finger starts a pinch, never a tap.
+                    state.pressed_at = None;
+                    state.pinch = state.spread().map(|(distance, _)| Pinch {
+                        distance: distance.max(1.0),
+                        zoom: state.user_zoom(),
+                    });
+                    shell.capture_event();
+                } else {
+                    state.pressed_at = Some(position);
+                }
+            }
+            Event::Touch(touch::Event::FingerMoved { id, position }) => {
+                if !state.fingers.iter().any(|(finger, _)| finger == id) {
+                    return;
+                }
+                let position = local(*position);
+                let previous = state
+                    .fingers
+                    .iter()
+                    .find(|(finger, _)| finger == id)
+                    .map(|(_, point)| *point);
+                state.finger(*id, position);
+                if let (Some(pinch), Some((distance, centre))) = (state.pinch, state.spread()) {
+                    let zoom = pinch.zoom * distance / pinch.distance;
+                    self.zoom_to(state, bounds, zoom, centre);
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                    shell.capture_event();
+                } else if let Some(previous) = previous
+                    && self.max_pan(state, bounds) > 0.0
+                {
+                    // One finger on a zoomed page pans sideways; the reader's
+                    // scrollable still takes the vertical part.
+                    let dx = position.x - previous.x;
+                    state.pan_x = (state.pan_x - dx).clamp(0.0, self.max_pan(state, bounds));
+                    shell.request_redraw();
+                }
+            }
+            Event::Touch(touch::Event::FingerLifted { id, position }) => {
+                let position = local(*position);
+                let was_pinch = state.pinch.is_some();
+                state.fingers.retain(|(finger, _)| finger != id);
+                if state.fingers.len() < 2 {
+                    state.pinch = None;
+                }
+                let start = state.pressed_at.take();
+                if was_pinch {
+                    shell.capture_event();
+                } else if let Some(start) = start
+                    && bounds.contains(position)
+                    && start.distance(position) <= TAP_SLOP
+                {
+                    let (x, y) = self.page_point(state, bounds, position);
+                    shell.publish((self.on_tap)(self.page.id, x, y));
+                }
+            }
+            Event::Touch(touch::Event::FingerLost { id, .. }) => {
+                state.fingers.retain(|(finger, _)| finger != id);
+                state.pinch = None;
+                state.pressed_at = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &Renderer,
+    ) -> mouse::Interaction {
+        let state = tree.state.downcast_ref::<State>();
+        let bounds = layout.bounds();
+        let Some(point) = cursor.position_over(bounds) else {
+            return mouse::Interaction::None;
+        };
+        let (x, y) = self.page_point(state, bounds, point);
+        if self.page.links.iter().any(|link| link.contains(x, y)) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::None
+        }
+    }
+}

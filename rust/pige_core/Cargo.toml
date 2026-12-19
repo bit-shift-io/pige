@@ -9,6 +9,8 @@ default = []
 # dependencies are only compiled when the adapter is enabled, so the default
 # desktop/Android build is unchanged until G5 turns it on.
 provider-google = ["dep:rand", "dep:reqwest", "dep:sha2", "dep:url"]
+# Fetch remote images for the rendered (engine) view when the user asks.
+remote-images = ["dep:reqwest"]
 provider-proton = [
     "dep:proton-core",
     "dep:proton-crypto",
@@ -37,6 +39,8 @@ rand = { version = "0.9", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
 sha2 = { version = "0.10", optional = true }
 url = { version = "2", optional = true }
+# Local time for quote attributions.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 markup5ever_rcdom = "0.39"
 # Narrow MIT fork of proton-core (see rust/vendor/proton-core/PROVENANCE.md).
 # It owns Proton protocol/SRP/OpenPGP only; Pige owns persistence and secrets.

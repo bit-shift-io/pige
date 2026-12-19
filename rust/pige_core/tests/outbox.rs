@@ -367,7 +367,7 @@ fn draft_provider_identity_round_trips_through_the_schema_migration() {
 
     let store = Store::open(&path).unwrap();
     store.migrate().unwrap();
-    assert_eq!(store.schema_version().unwrap(), 18);
+    assert_eq!(store.schema_version().unwrap(), pige_core::SCHEMA_VERSION);
 
     // The legacy draft reads back with no provider identity at all.
     let legacy = outbox_entry(&store, &OutboxId("legacy-draft".to_string()))

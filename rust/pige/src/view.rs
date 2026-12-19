@@ -141,7 +141,7 @@ impl App {
     /// The reader pane's width in logical points for a breakpoint, from the
     /// window size and the fixed pane widths. Used both to lay the pane out and
     /// to decide how many toolbar actions fit before the overflow.
-    fn reader_pane_width(&self, breakpoint: Breakpoint) -> f32 {
+    pub(crate) fn reader_pane_width(&self, breakpoint: Breakpoint) -> f32 {
         let content = (self.size.width - self.insets.left - self.insets.right).max(0.0);
         let border = theme::active().metrics.border_width;
         match breakpoint {

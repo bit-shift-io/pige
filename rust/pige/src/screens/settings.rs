@@ -36,6 +36,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
         notifications_section(app),
         theme_section(app),
         list_style_section(app),
+        html_engine_section(app),
         accounts_section(app),
         recipient_suggestions_section(app),
         components::action_card(
@@ -92,7 +93,7 @@ fn background_sync_section<'a>(app: &'a App) -> Element<'a, Message> {
         .spacing(palette.space.sm)
         .align_y(Alignment::Center),
         styled(
-            "Android schedules the interval above while this is on; desktop has no background scheduler.".to_string(),
+            "Syncs on the interval above while this is on: Android schedules it in the background; the desktop app syncs while it is open.".to_string(),
             TextRole::LabelMedium,
             palette.on_surface_variant,
         ),
@@ -158,6 +159,42 @@ fn theme_section<'a>(app: &'a App) -> Element<'a, Message> {
     .spacing(palette.space.sm)
     .align_y(Alignment::Center);
     section("Theme", body.into())
+}
+
+fn html_engine_section<'a>(app: &'a App) -> Element<'a, Message> {
+    use pige_core::settings::HtmlEngine;
+    let palette = theme::active();
+    let current = app.settings.html_engine;
+    let mut chips = row![components::chip(
+        "Simplified",
+        crate::html_render::engine_for(current).is_none(),
+        Message::SettingsHtmlEngineChanged(HtmlEngine::Simplified),
+    )]
+    .spacing(palette.space.sm)
+    .align_y(Alignment::Center);
+    for engine in pige_render::available() {
+        let setting = match engine {
+            pige_render::Engine::Blitz => HtmlEngine::Blitz,
+            pige_render::Engine::Servo => HtmlEngine::Servo,
+        };
+        chips = chips.push(components::chip(
+            engine.label(),
+            current == setting,
+            Message::SettingsHtmlEngineChanged(setting),
+        ));
+    }
+    let help = if pige_render::available().is_empty() {
+        "This build includes no HTML engine, so mail uses the simplified reader."
+    } else {
+        "Simplified restyles mail to the app theme. An engine keeps the sender's layout; remote content is never loaded unless you ask."
+    };
+    let body = column![
+        chips,
+        styled(help.to_string(), TextRole::LabelMedium, palette.on_surface_variant),
+    ]
+    .spacing(palette.space.xs)
+    .width(Fill);
+    section("HTML mail", body.into())
 }
 
 fn list_style_section<'a>(app: &'a App) -> Element<'a, Message> {

@@ -38,6 +38,7 @@ fn settings_round_trip_in_the_configuration_document() {
         prefetch_bodies: false,
         theme: ThemeMode::Dark,
         list_style: ListStyle::Cards,
+        html_engine: pige_core::settings::HtmlEngine::Blitz,
     };
     let doc = ConfigDocument {
         settings: settings.clone(),

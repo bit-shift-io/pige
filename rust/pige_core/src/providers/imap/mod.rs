@@ -182,17 +182,17 @@ impl ProviderFactory for ImapProviderFactory {
             shared.clone(),
         )))));
         session.mutations = Some(Box::new(ImapMutations::new(
-            Box::new(SharedTransport::new(shared)),
+            Box::new(SharedTransport::new(shared.clone())),
             server,
         )));
-        session.submission = Some(Box::new(ImapSubmission::new(
-            self.transports.clone(),
-            account.clone(),
-        )));
-        session.drafts = Some(Box::new(ImapDrafts::new(
-            self.transports.clone(),
-            account.clone(),
-        )));
+        // Drafts and the Sent copy reuse the same IMAP connection instead of
+        // logging in again for every operation (SMTP still has its own).
+        session.submission = Some(Box::new(
+            ImapSubmission::new(self.transports.clone(), account.clone()).with_imap(shared.clone()),
+        ));
+        session.drafts = Some(Box::new(
+            ImapDrafts::new(self.transports.clone(), account.clone()).with_imap(shared.clone()),
+        ));
         Ok(session)
     }
 }
@@ -207,8 +207,11 @@ impl ProviderFactory for ImapProviderFactory {
 /// without a borrow conflict between services.
 struct SharedTransport(Arc<AsyncMutex<Box<dyn MailTransport>>>);
 
+/// One session's IMAP connection, shared by its services.
+pub(crate) type SharedImap = Arc<AsyncMutex<Box<dyn MailTransport>>>;
+
 impl SharedTransport {
-    fn new(transport: Arc<AsyncMutex<Box<dyn MailTransport>>>) -> Self {
+    pub(crate) fn new(transport: Arc<AsyncMutex<Box<dyn MailTransport>>>) -> Self {
         Self(transport)
     }
 }
@@ -257,6 +260,21 @@ impl MailTransport for SharedTransport {
         self.0.lock().await.fetch_body(uid).await
     }
 
+    async fn fetch_structure(
+        &mut self,
+        uid: Uid,
+    ) -> std::result::Result<Option<crate::transport::MessageStructure>, TransportError> {
+        self.0.lock().await.fetch_structure(uid).await
+    }
+
+    async fn fetch_sections(
+        &mut self,
+        uid: Uid,
+        sections: &[String],
+    ) -> std::result::Result<Vec<(String, Vec<u8>)>, TransportError> {
+        self.0.lock().await.fetch_sections(uid, sections).await
+    }
+
     async fn fetch_flags(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, Flags)>, TransportError> {
         self.0.lock().await.fetch_flags(uids).await
     }
@@ -300,6 +318,8 @@ pub(crate) fn transport_error(error: crate::transport::TransportError) -> Provid
     if lowered.contains("login") || lowered.contains("auth") || lowered.contains("password") {
         ProviderError::reauthenticate("the mail server rejected the sign-in")
     } else {
+        // Device-local diagnostics only; the error itself stays redacted.
+        log::warn!("imap request failed: {message}");
         ProviderError::transient("the mail server request failed").with_source_detail(message)
     }
 }

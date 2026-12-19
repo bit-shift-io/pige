@@ -131,6 +131,8 @@ pub struct App {
     /// Android's system font-scale factor. The window scales by this and the
     /// logical size is reduced to match, so breakpoints still see real points.
     pub(crate) scale: f32,
+    /// Rendered-HTML reader state (see `crate::html_render`).
+    pub(crate) html: crate::html_render::HtmlState,
     pub(crate) size: Size,
     /// Android safe-area insets; zero on desktop.
     pub(crate) insets: iced_android::Insets,
@@ -230,7 +232,9 @@ impl App {
         iced_android::set_system_bars_dark(true);
 
         let mut startup = vec![
-            open.map(|_| Message::Noop),
+            // The window's own scale factor sets the density rendered HTML
+            // pages are rasterised at.
+            open.then(window::scale_factor).map(Message::WindowScale),
             Task::perform(async { api::settings() }, Message::SettingsLoaded),
         ];
         // Sync-on-open: kick a background sync through the normal message path
@@ -238,6 +242,9 @@ impl App {
         // exists. Window creation is never blocked on the network.
         if has_accounts {
             startup.push(crate::update::synced_with_prefetch(api::sync_all()));
+            // Bodies for headers already cached download alongside the sync
+            // (taking turns with its pages), not only after it finishes.
+            startup.push(crate::update::prefetch_task());
         }
         // An initialization problem (for example an unreadable configuration)
         // is surfaced through the same toast channel as any other message.
@@ -257,6 +264,7 @@ impl App {
                 search_scope: SearchScope::AllAccounts,
                 search_results: Vec::new(),
                 scale: 1.0,
+                html: Default::default(),
                 size: Size::new(900.0, 700.0),
                 insets: iced_android::Insets::default(),
                 dark,
@@ -305,6 +313,7 @@ impl App {
             search_scope: SearchScope::AllAccounts,
             search_results: Vec::new(),
             scale: 1.0,
+            html: Default::default(),
             size: Size::new(900.0, 700.0),
             insets: iced_android::Insets::default(),
             dark: true,
@@ -474,12 +483,41 @@ fn address_hash(email: &str) -> u64 {
     hash
 }
 
-/// A short list-row date: time today, weekday this week, month/day this year,
-/// and an ISO date for older mail.
+/// A short list-row date in the user's local time zone: time today, weekday
+/// this week, month/day this year, and an ISO date for older mail.
 pub fn format_list_date(now: i64, date: i64) -> String {
+    format_list_date_in(now, date, local_offset)
+}
+
+/// A full date and time in the user's local zone, for the reader header:
+/// `Fri, 19 Dec 2026, 14:05`.
+pub fn format_full_date(date: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_opt(date, 0).single() {
+        Some(time) if date > 0 => time.format("%a, %-d %b %Y, %H:%M").to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The local UTC offset in seconds at `unix`, honouring daylight saving for
+/// that instant. Falls back to UTC for an out-of-range timestamp.
+fn local_offset(unix: i64) -> i64 {
+    use chrono::{Offset, TimeZone};
+    chrono::Local
+        .timestamp_opt(unix, 0)
+        .single()
+        .map(|time| i64::from(time.offset().fix().local_minus_utc()))
+        .unwrap_or(0)
+}
+
+/// [`format_list_date`] with an explicit offset source, so tests are
+/// independent of the machine's time zone.
+fn format_list_date_in(now: i64, date: i64, offset: impl Fn(i64) -> i64) -> String {
     if date <= 0 {
         return String::new();
     }
+    let now = now + offset(now);
+    let date = date + offset(date);
 
     let now_days = now.max(0).div_euclid(86_400);
     let date_days = date.div_euclid(86_400);
@@ -695,9 +733,23 @@ mod tests {
         // 2025-03-04 09:00 UTC.
         let last_year = 1_741_078_800;
 
-        assert_eq!(format_list_date(now, today_9am), "09:00");
-        assert_eq!(format_list_date(now, six_days_ago), "Mon");
-        assert_eq!(format_list_date(now, last_year), "2025-03-04");
+        let utc = |_| 0;
+        assert_eq!(format_list_date_in(now, today_9am, utc), "09:00");
+        assert_eq!(format_list_date_in(now, six_days_ago, utc), "Mon");
+        assert_eq!(format_list_date_in(now, last_year, utc), "2025-03-04");
+    }
+
+    #[test]
+    fn list_dates_use_the_local_offset() {
+        // 2026-03-08 12:00 UTC is 22:30 in Adelaide (UTC+10:30 in March).
+        let now = 1_772_971_200;
+        let adelaide = |_| 37_800;
+        assert_eq!(format_list_date_in(now, now, adelaide), "22:30");
+        // 2026-03-08 15:00 UTC is already the 9th in Adelaide: "today"
+        // follows the local calendar, not UTC's.
+        let later = now + 3 * 3_600;
+        assert_eq!(format_list_date_in(later, later, adelaide), "01:30");
+        assert_eq!(format_list_date_in(later, now, adelaide), "Sun");
     }
 
     fn folder(id: &str, name: &str, kind: CoreFolderKind, unread: u32) -> FolderSummary {

@@ -11,7 +11,9 @@ mod v15;
 mod v16;
 mod v17;
 mod v18;
+mod v19;
 mod v2;
+mod v20;
 mod v3;
 mod v4;
 mod v5;
@@ -80,7 +82,9 @@ impl Store {
     /// provider draft identity columns (remote id, remote folder, push state,
     /// provider timestamp) to the outbox; v18 adds draft tombstones — deleted
     /// provider draft identities that the pull must skip and the sync pass
-    /// must drain.
+    /// must drain; v19 persists `Reply-To` so replies honour it; v20 copies the
+    /// message date onto folder memberships (trigger-maintained) and indexes
+    /// `(folder_id, date)` so the conversation list walks a folder newest-first.
     pub fn migrate(&self) -> Result<(), StoreError> {
         self.migrate_to(SCHEMA_VERSION)
     }
@@ -198,6 +202,14 @@ impl Store {
         if version < 18 && target >= 18 {
             v18::apply(&tx)?;
             version = 18;
+        }
+        if version < 19 && target >= 19 {
+            v19::apply(&tx)?;
+            version = 19;
+        }
+        if version < 20 && target >= 20 {
+            v20::apply(&tx)?;
+            version = 20;
         }
 
         // The rebuild must not leave a dangling reference behind; check before

@@ -42,35 +42,123 @@ pub fn parse_html(input: &str, allow_remote_images: bool) -> MailDocument {
     }
 }
 
-/// Turn a plain-text body into a document: blank lines separate paragraphs,
-/// and whitespace within a paragraph is collapsed.
+/// Turn a plain-text body into a document. Blank lines separate paragraphs;
+/// line breaks inside a paragraph are kept (signatures, addresses and lists
+/// are line-oriented); runs of `>`-prefixed lines become nested quotes; and
+/// `http(s)://` and `mailto:` URLs become links.
 pub fn plain_text_document(input: &str) -> MailDocument {
-    let mut blocks = Vec::new();
-    let mut current = String::new();
-    let flush = |current: &mut String, blocks: &mut Vec<Block>| {
-        let text = current.split_whitespace().collect::<Vec<_>>().join(" ");
-        current.clear();
-        if !text.is_empty() {
-            blocks.push(Block::Paragraph(vec![Inline::Text {
-                text,
-                style: InlineStyle::default(),
-            }]));
-        }
-    };
+    MailDocument {
+        blocks: plain_text_blocks(&input.replace("\r\n", "\n"), 0),
+    }
+}
 
-    for line in input.replace("\r\n", "\n").split('\n') {
-        if line.trim().is_empty() {
-            flush(&mut current, &mut blocks);
-        } else {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(line.trim());
+/// Deepest `>` nesting turned into quote blocks; deeper levels stay text.
+const MAX_PLAIN_QUOTE_DEPTH: usize = 8;
+
+fn plain_text_blocks(input: &str, depth: usize) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    let mut paragraph: Vec<&str> = Vec::new();
+    let mut quoted: Vec<&str> = Vec::new();
+
+    fn flush_paragraph(paragraph: &mut Vec<&str>, blocks: &mut Vec<Block>) {
+        let lines: Vec<&str> = paragraph.iter().map(|line| line.trim_end()).collect();
+        paragraph.clear();
+        let text = lines.join("\n");
+        let text = text.trim_matches('\n');
+        if !text.trim().is_empty() {
+            blocks.push(Block::Paragraph(linkify(text)));
         }
     }
-    flush(&mut current, &mut blocks);
+    fn flush_quote(quoted: &mut Vec<&str>, blocks: &mut Vec<Block>, depth: usize) {
+        if quoted.is_empty() {
+            return;
+        }
+        let inner = quoted
+            .iter()
+            .map(|line| {
+                let rest = line.trim_start().strip_prefix('>').unwrap_or(line);
+                rest.strip_prefix(' ').unwrap_or(rest)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        quoted.clear();
+        let inner_blocks = plain_text_blocks(&inner, depth + 1);
+        if !inner_blocks.is_empty() {
+            blocks.push(Block::Quote(inner_blocks));
+        }
+    }
 
-    MailDocument { blocks }
+    for line in input.split('\n') {
+        let is_quote = depth < MAX_PLAIN_QUOTE_DEPTH && line.trim_start().starts_with('>');
+        if is_quote {
+            flush_paragraph(&mut paragraph, &mut blocks);
+            quoted.push(line);
+            continue;
+        }
+        flush_quote(&mut quoted, &mut blocks, depth);
+        if line.trim().is_empty() {
+            flush_paragraph(&mut paragraph, &mut blocks);
+        } else {
+            paragraph.push(line);
+        }
+    }
+    flush_quote(&mut quoted, &mut blocks, depth);
+    flush_paragraph(&mut paragraph, &mut blocks);
+    blocks
+}
+
+/// Split text into plain runs and links for `http://`, `https://` and
+/// `mailto:` URLs. Trailing punctuation that usually ends a sentence is left
+/// out of the link.
+fn linkify(text: &str) -> Vec<Inline> {
+    let plain = |text: &str| Inline::Text {
+        text: text.to_string(),
+        style: InlineStyle::default(),
+    };
+    let mut inlines = Vec::new();
+    let mut rest = text;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let start = ["https://", "http://", "mailto:"]
+            .iter()
+            .filter_map(|scheme| lower.find(scheme))
+            .min();
+        let Some(start) = start else { break };
+        let tail = &rest[start..];
+        let mut end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"'))
+            .unwrap_or(tail.len());
+        while end > 0 && tail[..end].ends_with(['.', ',', ';', ':', '!', '?', ')', ']', '\'']) {
+            // Keep a closing paren that pairs with one inside the URL.
+            if tail[..end].ends_with(')')
+                && tail[..end].matches('(').count() >= tail[..end].matches(')').count()
+            {
+                break;
+            }
+            end -= 1;
+        }
+        let url = &tail[..end];
+        let scheme_only = ["https://", "http://", "mailto:"]
+            .iter()
+            .any(|scheme| url.eq_ignore_ascii_case(scheme));
+        if scheme_only {
+            inlines.push(plain(&rest[..start + end.max(1)]));
+            rest = &rest[start + end.max(1)..];
+            continue;
+        }
+        if start > 0 {
+            inlines.push(plain(&rest[..start]));
+        }
+        inlines.push(Inline::Link {
+            content: vec![plain(url)],
+            href: url.to_string(),
+        });
+        rest = &tail[end..];
+    }
+    if !rest.is_empty() {
+        inlines.push(plain(rest));
+    }
+    inlines
 }
 
 /// Builder state: image policy and the node budget.
@@ -699,6 +787,37 @@ mod tests {
                 style: InlineStyle::default(),
             }])
         );
+    }
+
+    #[test]
+    fn plain_text_keeps_line_breaks_quotes_and_links() {
+        let doc = plain_text_document(
+            "Thanks,\r\nAda\r\n\r\nOn Mon Bob wrote:\n> see https://example.com/a(b).\n>> older\n",
+        );
+        let text = |text: &str| Inline::Text {
+            text: text.to_string(),
+            style: InlineStyle::default(),
+        };
+        assert_eq!(doc.blocks[0], Block::Paragraph(vec![text("Thanks,\nAda")]));
+        assert_eq!(
+            doc.blocks[1],
+            Block::Paragraph(vec![text("On Mon Bob wrote:")])
+        );
+        let Block::Quote(quote) = &doc.blocks[2] else {
+            panic!("expected a quote, got {:?}", doc.blocks[2]);
+        };
+        assert_eq!(
+            quote[0],
+            Block::Paragraph(vec![
+                text("see "),
+                Inline::Link {
+                    content: vec![text("https://example.com/a(b)")],
+                    href: "https://example.com/a(b)".to_string(),
+                },
+                text("."),
+            ])
+        );
+        assert!(matches!(&quote[1], Block::Quote(inner) if inner.len() == 1));
     }
 
     #[test]

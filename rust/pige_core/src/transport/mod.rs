@@ -30,6 +30,9 @@ pub struct FolderState {
     pub uidvalidity: u32,
     pub uidnext: u32,
     pub exists: u32,
+    /// CONDSTORE `HIGHESTMODSEQ`, when the server reports it: any flag
+    /// change, arrival or expunge in the mailbox raises it.
+    pub highest_modseq: Option<u64>,
 }
 
 /// One message fetched from the server: UID, parsed header, flags, and size.
@@ -61,6 +64,36 @@ pub enum FlagOp {
     Add(Flags),
     Remove(Flags),
     Replace(Flags),
+}
+
+/// One leaf of a message's MIME tree as reported by IMAP `BODYSTRUCTURE`.
+///
+/// Used to read the text of a large message without downloading its
+/// attachments: the reader fetches only the text sections and lists the rest
+/// as attachments addressed by their IMAP section path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MimeLeaf {
+    /// IMAP section path, for example `1`, `2` or `1.2`.
+    pub section: String,
+    /// Lowercased `type/subtype`.
+    pub mime_type: String,
+    /// Lowercased `Content-Disposition` type, when present.
+    pub disposition: Option<String>,
+    /// The sender's filename (`filename` disposition or `name` type parameter),
+    /// still RFC 2047 encoded when the sender encoded it.
+    pub filename: Option<String>,
+    pub content_id: Option<String>,
+    /// Transfer-encoded size in bytes.
+    pub octets: u32,
+}
+
+/// A message's size and flattened MIME structure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageStructure {
+    pub size: u32,
+    /// `false` for a single-part message, whose only section is its body.
+    pub multipart: bool,
+    pub leaves: Vec<MimeLeaf>,
 }
 
 /// A transport-level failure. Implementors map their own errors into a message.
@@ -117,6 +150,21 @@ pub trait MailTransport: Send {
         max_bytes: usize,
     ) -> Result<Vec<(Uid, String)>, TransportError>;
     async fn fetch_body(&mut self, uid: Uid) -> Result<Vec<u8>, TransportError>;
+    /// The message's size and MIME structure, or `None` when the transport
+    /// cannot report structure (callers then fall back to [`Self::fetch_body`]).
+    async fn fetch_structure(
+        &mut self,
+        uid: Uid,
+    ) -> Result<Option<MessageStructure>, TransportError>;
+    /// Fetch each named section as a standalone MIME entity: the section's
+    /// MIME header followed by its (still transfer-encoded) body, so the
+    /// regular parser can decode it. Returned in request order; a section the
+    /// server did not return is omitted.
+    async fn fetch_sections(
+        &mut self,
+        uid: Uid,
+        sections: &[String],
+    ) -> Result<Vec<(String, Vec<u8>)>, TransportError>;
     async fn fetch_flags(&mut self, uids: &[Uid]) -> Result<Vec<(Uid, Flags)>, TransportError>;
     async fn search(&mut self, query: &str) -> Result<Vec<Uid>, TransportError>;
     async fn store_flags(&mut self, uids: &[Uid], flags: FlagOp) -> Result<(), TransportError>;

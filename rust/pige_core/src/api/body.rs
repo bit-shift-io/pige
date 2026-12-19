@@ -120,19 +120,20 @@ pub(crate) fn provider_document(
     plain_text: Option<&str>,
     html: Option<&str>,
 ) -> Option<MailDocument> {
+    // HTML that sanitizes to nothing (oversize, or nothing but stripped
+    // markup) must not hide a readable plain-text part.
     if let Some(html) = html {
-        return Some(parse_html(html, false));
+        let document = parse_html(html, false);
+        if !document.is_empty() || plain_text.is_none() {
+            return Some(document);
+        }
     }
     plain_text.map(plain_text_document)
 }
 
 /// Build a [`MailDocument`] from a cached body, preferring HTML.
 pub(crate) fn document_from_body(body: &Body) -> Option<MailDocument> {
-    if let Some(html) = &body.html {
-        Some(parse_html(html, false))
-    } else {
-        body.plain_text.as_deref().map(plain_text_document)
-    }
+    provider_document(body.plain_text.as_deref(), body.html.as_deref())
 }
 
 #[cfg(test)]

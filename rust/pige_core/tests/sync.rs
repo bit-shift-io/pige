@@ -66,6 +66,7 @@ fn state(uidvalidity: u32, uidnext: u32) -> FolderState {
         uidvalidity,
         uidnext,
         exists: uidnext.saturating_sub(1),
+        highest_modseq: None,
     }
 }
 

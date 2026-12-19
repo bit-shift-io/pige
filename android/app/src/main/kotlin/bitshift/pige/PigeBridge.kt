@@ -17,6 +17,8 @@ import org.json.JSONArray
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
@@ -32,6 +34,17 @@ object PigeBridge {
     /// settings calls [scheduleSync] to replace this work.
     private const val MIN_SYNC_MINUTES = 15
     private const val WORK_NAME = "pige-sync"
+    private const val LEAVE_WORK_NAME = "pige-sync-after-leaving"
+    private const val PREFS = "pige-sync"
+    private const val KEY_SYNC_MINUTES = "scheduled-minutes"
+    /// Long enough for the in-app sync, cut off when the app went to the
+    /// background, to fail and release its sync lease first.
+    private const val LEAVE_DELAY_SECONDS = 15L
+
+    /// Set from [scheduleSync] / [cancelSync]: whether the user wants mail
+    /// synced in the background at all.
+    @Volatile
+    private var backgroundSyncEnabled = false
 
     private var appContext: Context? = null
     // A weak reference avoids retaining a destroyed Activity across recreation.
@@ -386,6 +399,7 @@ object PigeBridge {
     /// (clamped to WorkManager's 15-minute minimum) while connected.
     @JvmStatic
     fun scheduleSync(minutes: Int) {
+        backgroundSyncEnabled = true
         val interval = minutes.coerceAtLeast(MIN_SYNC_MINUTES).toLong()
         val request = PeriodicWorkRequestBuilder<SyncWorker>(interval, TimeUnit.MINUTES)
             .setConstraints(
@@ -395,18 +409,57 @@ object PigeBridge {
             )
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
             .build()
+        // Re-registering the same schedule on every launch with UPDATE replaced
+        // the job underneath a running worker, which WorkManager then stopped
+        // mid-sync. Only an interval change updates; otherwise KEEP is a no-op.
+        val prefs = getAppContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val policy = if (prefs.getLong(KEY_SYNC_MINUTES, -1L) == interval) {
+            ExistingPeriodicWorkPolicy.KEEP
+        } else {
+            ExistingPeriodicWorkPolicy.UPDATE
+        }
         WorkManager.getInstance(getAppContext()).enqueueUniquePeriodicWork(
             WORK_NAME,
-            ExistingPeriodicWorkPolicy.UPDATE,
+            policy,
             request,
         )
+        prefs.edit().putLong(KEY_SYNC_MINUTES, interval).apply()
+    }
+
+    /// Called when the app leaves the screen: finish syncing (and warming
+    /// message bodies) in a one-off maintenance run instead of waiting up to
+    /// the periodic interval. Repeated calls keep the one already queued.
+    @JvmStatic
+    fun syncAfterLeaving() {
+        if (!backgroundSyncEnabled) return
+        val request = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setInitialDelay(LEAVE_DELAY_SECONDS, TimeUnit.SECONDS)
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+            )
+            .build()
+        try {
+            WorkManager.getInstance(getAppContext()).enqueueUniqueWork(
+                LEAVE_WORK_NAME,
+                ExistingWorkPolicy.KEEP,
+                request,
+            )
+        } catch (error: IllegalStateException) {
+            Log.w("pige", "could not queue the leave-app sync", error)
+        }
     }
 
     /// Cancel the unique periodic sync, for when the user turns background sync
     /// off. Safe to call when no work is enqueued.
     @JvmStatic
     fun cancelSync() {
+        backgroundSyncEnabled = false
+        getAppContext().getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().remove(KEY_SYNC_MINUTES).apply()
         WorkManager.getInstance(getAppContext()).cancelUniqueWork(WORK_NAME)
+        WorkManager.getInstance(getAppContext()).cancelUniqueWork(LEAVE_WORK_NAME)
     }
 
     /// Ask the Rust maintenance slice to stop at its next page boundary. The

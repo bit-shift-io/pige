@@ -38,6 +38,60 @@ pub fn password_field<'a>(
     field(label, value, true, on_input)
 }
 
+/// A bare single-line input for a [`compose_line`].
+pub fn line_input<'a>(
+    placeholder: &str,
+    value: &'a str,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let value_style = palette.role(TextRole::BodyLarge);
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .size(value_style.size)
+        .line_height(value_style.line_height())
+        .font(value_style.font)
+        .padding([palette.space.sm, 0.0])
+        .style(palette.text_input())
+        .into()
+}
+
+/// One line of the composer, laid out like Gmail's: an optional short label,
+/// the content, an optional trailing control, and a full-width hairline
+/// under the line.
+pub fn compose_line<'a>(
+    label: Option<&str>,
+    content: Element<'a, Message>,
+    trailing: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let label_style = palette.role(TextRole::BodyLarge);
+    let mut line = iced::widget::row![].spacing(palette.space.md).align_y(Alignment::Center);
+    if let Some(label) = label {
+        line = line.push(styled_text(label, label_style, palette.on_surface_variant));
+    }
+    line = line.push(container(content).width(Fill));
+    if let Some(trailing) = trailing {
+        line = line.push(trailing);
+    }
+    let hairline = container(iced::widget::space())
+        .width(Fill)
+        .height(palette.metrics.border_width)
+        .style(move |_| container::Style {
+            background: Some(palette.outline_variant.into()),
+            ..Default::default()
+        });
+    column![
+        container(line)
+            .width(Fill)
+            .center_y(palette.metrics.compose_line_height)
+            .padding([0.0, palette.space.lg]),
+        hairline,
+    ]
+    .width(Fill)
+    .into()
+}
+
 fn field<'a>(
     label: &str,
     value: &'a str,
@@ -71,30 +125,26 @@ fn field<'a>(
 /// editor's own [`text_editor::Action`] so typing, selection, and paste all flow
 /// through the same widget.
 pub fn text_area<'a>(
-    label: &str,
+    hint: &'a str,
     content: &'a text_editor::Content,
     height: Length,
     on_action: impl Fn(text_editor::Action) -> Message + 'a,
 ) -> Element<'a, Message> {
     let palette = theme::active();
-    let label_style = palette.role(TextRole::LabelMedium);
     let value_style = palette.role(TextRole::BodyLarge);
 
     let editor = text_editor(content)
-        .placeholder("Write your message")
+        .placeholder(hint)
         .on_action(on_action)
         .height(height)
         .size(value_style.size)
         .line_height(value_style.line_height())
         .font(value_style.font)
-        .padding(palette.space.sm)
+        .padding([palette.space.md, palette.space.lg])
         .style(move |_, _| text_editor::Style {
-            background: palette.surface_container_high.into(),
-            border: iced::Border {
-                color: palette.outline_variant,
-                width: palette.metrics.border_width,
-                radius: palette.radius.md.into(),
-            },
+            // Gmail-style: the body is the page itself, no box around it.
+            background: iced::Color::TRANSPARENT.into(),
+            border: iced::Border::default(),
             placeholder: palette.on_surface_variant,
             value: palette.on_surface,
             selection: iced::Color {
@@ -103,13 +153,7 @@ pub fn text_area<'a>(
             },
         });
 
-    column![
-        styled_text(label, label_style, palette.on_surface_variant),
-        editor,
-    ]
-    .spacing(palette.space.xs)
-    .width(Fill)
-    .into()
+    editor.into()
 }
 
 /// The always-visible search field used in the list chrome.
@@ -174,11 +218,15 @@ struct Underline<'a> {
 
 impl Underline<'_> {
     fn focused(&self, tree: &Tree) -> bool {
-        self.input
-            && tree.children[0]
-                .state
-                .downcast_ref::<InputState>()
-                .is_focused()
+        // The input is the direct child, or somewhere inside a thin wrapper
+        // (the recipient field's caret adapter, a labelled compose line).
+        fn find(tree: &Tree) -> bool {
+            if tree.tag == iced::advanced::widget::tree::Tag::of::<InputState>() {
+                return tree.state.downcast_ref::<InputState>().is_focused();
+            }
+            tree.children.iter().any(find)
+        }
+        self.input && tree.children.first().is_some_and(find)
     }
 }
 

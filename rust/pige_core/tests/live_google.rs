@@ -137,6 +137,7 @@ async fn live_gmail_read_and_sync() {
             SyncRequest {
                 cursor: None,
                 initial_limit: 10,
+                secondary_folder_secs: None,
             },
             &ctx,
         )

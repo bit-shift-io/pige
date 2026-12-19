@@ -17,7 +17,10 @@ use pige_core::{
         BackupStore, CredentialStore,
         fake::{FakeCredentials, FakeNotifier, FakeOpener, FakeTransportFactory},
     },
-    transport::{FakeTransport, FolderState, RemoteFolder, RemoteMessage, UidRange},
+    transport::{
+        FakeTransport, FolderState, MessageStructure, MimeLeaf, RemoteFolder, RemoteMessage,
+        UidRange,
+    },
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -152,6 +155,7 @@ fn inbox_transport(messages: Vec<RemoteMessage>) -> FakeTransport {
                 uidvalidity: 1,
                 uidnext,
                 exists: count,
+                highest_modseq: None,
             },
         )]),
         ..FakeTransport::default()
@@ -395,7 +399,10 @@ async fn sync_all_updates_snapshot_and_emits_new_mail() {
     assert_eq!(snapshot.sections.len(), 1);
     assert_eq!(snapshot.sections[0].account_id, id);
     assert_eq!(snapshot.sections[0].folders.len(), 1);
-    assert_eq!(snapshot.sections[0].folders[0].name, "INBOX");
+    assert_eq!(
+        snapshot.sections[0].folders[0].name, "Inbox",
+        "INBOX displays as Inbox"
+    );
     assert_eq!(snapshot.sections[0].folders[0].unread, 2);
     assert_eq!(snapshot.sections[0].unread, 2);
     assert_eq!(snapshot.unified_inbox_unread, 2);
@@ -707,7 +714,7 @@ async fn unread_rollups_cover_folder_account_and_unified_inbox() {
     let inbox = work
         .folders
         .iter()
-        .find(|folder| folder.name == "INBOX")
+        .find(|folder| folder.name == "Inbox")
         .expect("work inbox");
     assert_eq!(inbox.unread, 2);
     let sent = work
@@ -1218,6 +1225,7 @@ async fn prefetch_skips_reused_uids_from_a_different_mailbox_epoch() {
             uidvalidity: 2,
             uidnext: 2,
             exists: 1,
+            highest_modseq: None,
         },
     );
     harness.factory.add_transport(account.clone(), transport);
@@ -1529,6 +1537,7 @@ fn new_mail_transport(messages: Vec<RemoteMessage>, bodies: Vec<(Uid, Vec<u8>)>)
                 uidvalidity: 1,
                 uidnext,
                 exists: count,
+                highest_modseq: None,
             },
         )]),
         bodies: HashMap::from([(
@@ -2233,6 +2242,7 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
                 uidvalidity: 1,
                 uidnext: 2,
                 exists: 1,
+                highest_modseq: None,
             },
         )]),
         bodies: HashMap::from([("INBOX".to_string(), HashMap::from([(Uid(1), raw)]))]),
@@ -2284,7 +2294,7 @@ Content-Type: text/html; charset=utf-8\r\n\r\n\
 }
 
 #[tokio::test]
-async fn oversized_body_is_not_fetched_or_cached() {
+async fn large_message_reads_text_sections_without_downloading_attachments() {
     let _guard = TEST_LOCK.lock().await;
     let harness = Harness::new();
 
@@ -2298,13 +2308,56 @@ async fn oversized_body_is_not_fetched_or_cached() {
     store.upsert_folder(&inbox).unwrap();
     let mut message = stored_message(&inbox, 1);
     message.thread_id = ThreadId("thread-huge".to_string());
-    message.header.size = 20 * 1024 * 1024; // 20 MiB, over the 10 MiB cap
+    message.header.size = 20 * 1024 * 1024; // 20 MiB of attachment
     store.upsert_message(&message).unwrap();
 
-    harness.factory.add_transport(
-        account_id.clone(),
-        inbox_transport(vec![remote_message(1, "huge", "sender@example.com")]),
+    let leaf =
+        |section: &str, mime: &str, disposition: Option<&str>, name: Option<&str>, octets| {
+            MimeLeaf {
+                section: section.to_string(),
+                mime_type: mime.to_string(),
+                disposition: disposition.map(str::to_string),
+                filename: name.map(str::to_string),
+                content_id: None,
+                octets,
+            }
+        };
+    let mut transport = inbox_transport(vec![remote_message(1, "huge", "sender@example.com")]);
+    transport.structures.insert(
+        "INBOX".to_string(),
+        HashMap::from([(
+            Uid(1),
+            MessageStructure {
+                size: 20 * 1024 * 1024,
+                multipart: true,
+                leaves: vec![
+                    leaf("1", "text/plain", None, None, 32),
+                    leaf(
+                        "2",
+                        "video/mp4",
+                        Some("attachment"),
+                        Some("holiday.mp4"),
+                        20_000_000,
+                    ),
+                ],
+            },
+        )]),
     );
+    transport.sections.insert(
+        "INBOX".to_string(),
+        HashMap::from([
+            (
+                (Uid(1), "1".to_string()),
+                b"Content-Type: text/plain; charset=utf-8\r\n\r\nSee the video attached.".to_vec(),
+            ),
+            (
+                (Uid(1), "2".to_string()),
+                b"Content-Type: video/mp4\r\nContent-Transfer-Encoding: base64\r\n\r\nAAEC"
+                    .to_vec(),
+            ),
+        ]),
+    );
+    harness.factory.add_transport(account_id.clone(), transport);
 
     let snapshot = api::open_conversation(&ThreadId("thread-huge".to_string()))
         .await
@@ -2313,22 +2366,34 @@ async fn oversized_body_is_not_fetched_or_cached() {
         .selected_conversation
         .as_ref()
         .expect("selected conversation");
-    assert_eq!(detail.messages[0].body, Some(MessageBody::TooLarge));
+    let Some(MessageBody::Document(document)) = &detail.messages[0].body else {
+        panic!(
+            "expected a readable body, got {:?}",
+            detail.messages[0].body
+        );
+    };
+    assert!(mail_doc_text(document).contains("See the video attached."));
 
-    // No fetch was attempted and no body was cached.
     let transport = harness
         .factory
         .transport(&account_id)
         .await
         .expect("shared transport");
-    assert!(transport.fetch_body_calls.is_empty());
     assert!(
-        harness
-            .open_store()
-            .body(&detail.messages[0].id)
-            .unwrap()
-            .is_none()
+        transport.fetch_body_calls.is_empty(),
+        "the whole message is never downloaded"
     );
+    assert_eq!(
+        transport.fetch_sections_calls,
+        vec![("INBOX".to_string(), Uid(1), vec!["1".to_string()])],
+        "only the text section is fetched"
+    );
+    let attachments = harness
+        .open_store()
+        .attachments(&detail.messages[0].id)
+        .unwrap();
+    assert_eq!(attachments.len(), 1);
+    assert_eq!(attachments[0].filename, "holiday.mp4");
 }
 
 /// Flatten a document to its visible text, for body assertions in API tests.
@@ -2665,6 +2730,7 @@ async fn opening_an_other_folder_syncs_it_when_no_cache_exists() {
                     uidvalidity: 1,
                     uidnext: 2,
                     exists: 1,
+                    highest_modseq: None,
                 },
             ),
             (
@@ -2673,6 +2739,7 @@ async fn opening_an_other_folder_syncs_it_when_no_cache_exists() {
                     uidvalidity: 1,
                     uidnext: 2,
                     exists: 1,
+                    highest_modseq: None,
                 },
             ),
         ]),

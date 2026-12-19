@@ -25,6 +25,39 @@ use pige_core::providers::{
 };
 use pige_core::transport::{Capabilities, FakeTransport, FolderState, RemoteFolder, RemoteMessage};
 
+/// Run one whole IMAP sync pass. The adapter pages one mailbox at a time
+/// (Inbox first); these tests assert on a complete pass, so the pages are
+/// merged into one page carrying every change and the final checkpoint.
+trait FullPass {
+    async fn next_pass(
+        &mut self,
+        request: SyncRequest,
+        ctx: &OperationContext,
+    ) -> Result<ChangePage, pige_core::providers::ProviderError>;
+}
+
+impl FullPass for Box<dyn pige_core::providers::SyncService> {
+    async fn next_pass(
+        &mut self,
+        mut request: SyncRequest,
+        ctx: &OperationContext,
+    ) -> Result<ChangePage, pige_core::providers::ProviderError> {
+        let mut changes = Vec::new();
+        loop {
+            let page = self.next_page(request.clone(), ctx).await?;
+            changes.extend(page.changes);
+            if !page.has_more {
+                return Ok(ChangePage {
+                    changes,
+                    checkpoint: page.checkpoint,
+                    has_more: false,
+                });
+            }
+            request.cursor = Some(page.checkpoint);
+        }
+    }
+}
+
 fn account() -> Account {
     Account {
         id: AccountId("acct-imap".to_string()),
@@ -95,6 +128,7 @@ fn state(uidvalidity: u32, uidnext: u32) -> FolderState {
         uidvalidity,
         uidnext,
         exists: uidnext.saturating_sub(1),
+        highest_modseq: None,
     }
 }
 
@@ -725,10 +759,11 @@ async fn initial_window_is_not_full_snapshot() {
     let page = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: None,
                 initial_limit: 300,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -788,10 +823,11 @@ async fn epoch_reset_reconciles_only_affected_mailbox() {
     let first_page = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: None,
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -811,10 +847,11 @@ async fn epoch_reset_reconciles_only_affected_mailbox() {
     let page = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: Some(first_page.checkpoint),
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1166,10 +1203,11 @@ async fn select_failure_is_reported_not_treated_as_an_empty_folder() {
     let result = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: None,
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1241,10 +1279,11 @@ async fn unselectable_folder_is_not_selected() {
     let page = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: None,
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1392,10 +1431,11 @@ async fn new_other_folder_can_be_adopted_on_demand() {
     let first = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: None,
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1423,10 +1463,11 @@ async fn new_other_folder_can_be_adopted_on_demand() {
     let adopted = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: Some(seeded),
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1451,8 +1492,16 @@ async fn new_other_folder_can_be_adopted_on_demand() {
         "the adopted folder is now tracked by its own progress"
     );
 
-    // It keeps syncing without another request: a newer Work UID is reported by
-    // the ordinary delta path.
+    // It keeps syncing without another request once it is due again (folders
+    // other than Inbox/Sent are re-checked every few passes): age its last
+    // sync, and a newer Work UID is reported by the ordinary delta path.
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&adopted_cursor.payload).expect("cursor json");
+    for mailbox in payload["mailboxes"].as_array_mut().expect("mailboxes") {
+        mailbox["synced_at"] = serde_json::json!(0);
+    }
+    let adopted_cursor =
+        pige_core::providers::ProviderCursor::new(adopted_cursor.version, payload.to_string());
     let after = FakeTransport {
         folders: vec![
             folder("INBOX", FolderKind::Inbox),
@@ -1477,10 +1526,11 @@ async fn new_other_folder_can_be_adopted_on_demand() {
     let delta = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: Some(adopted_cursor),
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1574,10 +1624,11 @@ async fn folder_rename_does_not_merge_unrelated_uid_identity() {
     let first_page = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: None,
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1609,10 +1660,11 @@ async fn folder_rename_does_not_merge_unrelated_uid_identity() {
     let page = session
         .sync_service()
         .unwrap()
-        .next_page(
+        .next_pass(
             SyncRequest {
                 cursor: Some(first_page.checkpoint),
                 initial_limit: 100,
+                secondary_folder_secs: None,
             },
             &context(),
         )
@@ -1648,4 +1700,167 @@ async fn folder_rename_does_not_merge_unrelated_uid_identity() {
         identity::message_remote_id("Sent", 9, Uid(7)),
         "a rename must not collapse two identities"
     );
+}
+
+#[tokio::test]
+async fn idle_pass_fetches_flags_only_and_headers_just_for_changed_flags() {
+    let transports = Arc::new(FakeTransportFactory::default());
+    let account = account();
+    let base = FakeTransport {
+        folders: vec![folder("INBOX", FolderKind::Inbox)],
+        states: HashMap::from([("INBOX".to_string(), state(1, 4))]),
+        messages: HashMap::from([(
+            "INBOX".to_string(),
+            vec![message(1, "a"), message(2, "b"), message(3, "c")],
+        )]),
+        ..FakeTransport::default()
+    };
+    transports.add_transport(account.id.clone(), base.clone());
+    let mut session = open(transports.clone()).await;
+    let first = session
+        .sync_service()
+        .unwrap()
+        .next_pass(
+            SyncRequest {
+                cursor: None,
+                initial_limit: 100,
+                secondary_folder_secs: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("first sync");
+
+    // Nothing changed on the server: flags only, no headers.
+    transports.add_transport(account.id.clone(), base.clone());
+    let mut session = open(transports.clone()).await;
+    let idle = session
+        .sync_service()
+        .unwrap()
+        .next_pass(
+            SyncRequest {
+                cursor: Some(first.checkpoint.clone()),
+                initial_limit: 100,
+                secondary_folder_secs: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("idle sync");
+    assert!(
+        upserted(&idle).is_empty(),
+        "an idle pass reports no messages"
+    );
+    let fake = transports.transport(&account.id).await.unwrap();
+    assert!(
+        fake.fetch_learning_headers_calls.is_empty(),
+        "an idle pass must not re-download headers"
+    );
+    assert_eq!(fake.fetch_flags_calls.len(), 1);
+
+    // Message 2 is read elsewhere: only its headers are fetched.
+    let mut changed = base.clone();
+    changed.messages.get_mut("INBOX").unwrap()[1].flags.seen = true;
+    transports.add_transport(account.id.clone(), changed);
+    let mut session = open(transports.clone()).await;
+    let page = session
+        .sync_service()
+        .unwrap()
+        .next_pass(
+            SyncRequest {
+                cursor: Some(first.checkpoint),
+                initial_limit: 100,
+                secondary_folder_secs: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("flag sync");
+    assert_eq!(upserted(&page), vec![("INBOX".to_string(), 1, 2)]);
+    let fake = transports.transport(&account.id).await.unwrap();
+    assert_eq!(
+        fake.fetch_learning_headers_calls,
+        vec![("INBOX".to_string(), vec![Uid(2)])]
+    );
+}
+
+#[tokio::test]
+async fn unchanged_condstore_modseq_skips_the_flag_fetch() {
+    let transports = Arc::new(FakeTransportFactory::default());
+    let account = account();
+    let inbox_state = FolderState {
+        highest_modseq: Some(77),
+        ..state(1, 3)
+    };
+    let base = FakeTransport {
+        folders: vec![folder("INBOX", FolderKind::Inbox)],
+        states: HashMap::from([("INBOX".to_string(), inbox_state)]),
+        messages: HashMap::from([("INBOX".to_string(), vec![message(1, "a"), message(2, "b")])]),
+        ..FakeTransport::default()
+    };
+    transports.add_transport(account.id.clone(), base.clone());
+    let mut session = open(transports.clone()).await;
+    let first = session
+        .sync_service()
+        .unwrap()
+        .next_pass(
+            SyncRequest {
+                cursor: None,
+                initial_limit: 100,
+                secondary_folder_secs: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("first sync");
+
+    // Same HIGHESTMODSEQ, UIDNEXT and count: nothing to ask the server.
+    transports.add_transport(account.id.clone(), base.clone());
+    let mut session = open(transports.clone()).await;
+    let idle = session
+        .sync_service()
+        .unwrap()
+        .next_pass(
+            SyncRequest {
+                cursor: Some(first.checkpoint.clone()),
+                initial_limit: 100,
+                secondary_folder_secs: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("idle sync");
+    assert!(upserted(&idle).is_empty() && removed(&idle).is_empty());
+    let fake = transports.transport(&account.id).await.unwrap();
+    assert!(
+        fake.fetch_flags_calls.is_empty(),
+        "no flag fetch for an unchanged folder"
+    );
+
+    // A raised HIGHESTMODSEQ (a flag changed elsewhere) reconciles again.
+    let mut changed = base.clone();
+    changed.states.insert(
+        "INBOX".to_string(),
+        FolderState {
+            highest_modseq: Some(78),
+            ..inbox_state
+        },
+    );
+    changed.messages.get_mut("INBOX").unwrap()[0].flags.seen = true;
+    transports.add_transport(account.id.clone(), changed);
+    let mut session = open(transports.clone()).await;
+    let page = session
+        .sync_service()
+        .unwrap()
+        .next_pass(
+            SyncRequest {
+                cursor: Some(first.checkpoint),
+                initial_limit: 100,
+                secondary_folder_secs: None,
+            },
+            &context(),
+        )
+        .await
+        .expect("changed sync");
+    assert_eq!(upserted(&page), vec![("INBOX".to_string(), 1, 1)]);
 }

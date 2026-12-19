@@ -152,6 +152,8 @@ pub struct Metrics {
     pub menu_width: f32,
     pub compose_width: f32,
     pub compose_body_height: f32,
+    /// Height of each From/To/Cc/Bcc/Subject line in the composer.
+    pub compose_line_height: f32,
     pub dialog_shadow_blur: f32,
     pub dialog_shadow_y: f32,
     pub pull_threshold: f32,
@@ -430,6 +432,7 @@ const METRICS: Metrics = Metrics {
     menu_width: 240.0,
     compose_width: 640.0,
     compose_body_height: 220.0,
+    compose_line_height: 52.0,
     dialog_shadow_blur: 16.0,
     dialog_shadow_y: 6.0,
     pull_threshold: 64.0,

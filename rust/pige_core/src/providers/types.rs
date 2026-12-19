@@ -298,6 +298,10 @@ pub enum MailChange {
 pub struct SyncRequest {
     pub cursor: Option<ProviderCursor>,
     pub initial_limit: u32,
+    /// How often, in seconds, folders other than Inbox and Sent are
+    /// re-checked; `None` leaves it to the provider (15 minutes for IMAP).
+    #[serde(default)]
+    pub secondary_folder_secs: Option<u64>,
 }
 
 /// One page of mailbox changes plus the checkpoint that resumes after it.

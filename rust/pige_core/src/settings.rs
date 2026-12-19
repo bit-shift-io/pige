@@ -44,6 +44,20 @@ pub enum ListStyle {
     Cards,
 }
 
+/// How HTML mail is shown in the reader.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HtmlEngine {
+    /// pige's own simplified reader: text, links and images restyled to the
+    /// app theme. Always available.
+    #[default]
+    Simplified,
+    /// The Blitz engine, keeping the sender's layout.
+    Blitz,
+    /// The Servo engine (desktop builds that include it).
+    Servo,
+}
+
 /// Everything the user can change about pige's behaviour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,6 +76,9 @@ pub struct Settings {
     pub theme: ThemeMode,
     /// How message rows in a folder are presented.
     pub list_style: ListStyle,
+    /// How HTML mail is drawn. A build without the chosen engine falls back
+    /// to the simplified reader.
+    pub html_engine: HtmlEngine,
 }
 
 impl Default for Settings {
@@ -73,6 +90,7 @@ impl Default for Settings {
             prefetch_bodies: true,
             theme: ThemeMode::System,
             list_style: ListStyle::Plain,
+            html_engine: HtmlEngine::Simplified,
         }
     }
 }

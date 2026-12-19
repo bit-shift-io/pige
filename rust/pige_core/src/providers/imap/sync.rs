@@ -56,6 +56,26 @@ pub struct ImapSyncState {
     /// them.
     #[serde(default)]
     pub requested: Vec<String>,
+    /// Mailboxes already synced in the current pass. A pass syncs one mailbox
+    /// per page, Inbox first, so new Inbox mail is committed (and shown)
+    /// before Sent, Trash or All Mail are read. Empty between passes.
+    #[serde(default)]
+    pub pass_done: Vec<String>,
+    /// Unix seconds when the current pass began. An interrupted pass older
+    /// than [`PASS_STALE_SECS`] is abandoned so the next pass starts at Inbox
+    /// again instead of finishing the tail of an old one.
+    #[serde(default)]
+    pub pass_started: i64,
+}
+
+/// How long an interrupted pass may be resumed before it is restarted.
+const PASS_STALE_SECS: i64 = 300;
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Durable progress for a single mailbox inside [`ImapSyncState`].
@@ -72,6 +92,15 @@ pub struct MailboxProgress {
     /// written. A bounded bootstrap window leaves this false so older cached
     /// messages are never swept.
     pub snapshot_complete: bool,
+    /// CONDSTORE HIGHESTMODSEQ at the last sync, when the server has it.
+    #[serde(default)]
+    pub highest_modseq: Option<u64>,
+    /// Message count (EXISTS) at the last sync.
+    #[serde(default)]
+    pub exists: u32,
+    /// Unix seconds of the last sync of this mailbox; 0 when unknown.
+    #[serde(default)]
+    pub synced_at: i64,
 }
 
 /// One previously-reported message: its UID and the flags last seen for it.
@@ -125,6 +154,8 @@ impl ImapSyncState {
             version: SYNC_CURSOR_VERSION,
             mailboxes: Vec::new(),
             requested: Vec::new(),
+            pass_done: Vec::new(),
+            pass_started: 0,
         }
     }
 
@@ -145,13 +176,24 @@ impl ImapSyncState {
 }
 
 /// A [`SyncService`] over a live IMAP transport.
+/// How often folders other than Inbox and Sent are re-checked when the
+/// request does not say ([`SyncRequest::secondary_folder_secs`]).
+const DEFAULT_SECONDARY_FOLDER_SECS: i64 = 15 * 60;
+
 pub struct ImapSync {
     transport: Box<dyn MailTransport>,
+    /// The folder LIST for the pass in progress, keyed by its start time.
+    /// One pass is one page per mailbox; listing once per pass instead of once
+    /// per page saves a round trip (and a large response on Gmail) per folder.
+    listed: Option<(i64, Vec<RemoteFolder>)>,
 }
 
 impl ImapSync {
     pub fn new(transport: Box<dyn MailTransport>) -> Self {
-        Self { transport }
+        Self {
+            transport,
+            listed: None,
+        }
     }
 }
 
@@ -174,11 +216,21 @@ impl SyncService for ImapSync {
         // pre-existing mail and must not notify.
         let account_first_sync = state.mailboxes.is_empty();
 
-        let folders = self
-            .transport
-            .list_folders()
-            .await
-            .map_err(transport_error)?;
+        let t0 = std::time::Instant::now();
+        // Mid-pass pages reuse the pass's LIST; a new pass lists afresh.
+        let now = unix_now();
+        let mid_pass = !state.pass_done.is_empty()
+            && now.saturating_sub(state.pass_started) <= PASS_STALE_SECS;
+        let folders = match &self.listed {
+            Some((started, folders)) if mid_pass && *started == state.pass_started => {
+                folders.clone()
+            }
+            _ => self
+                .transport
+                .list_folders()
+                .await
+                .map_err(transport_error)?,
+        };
         // A `\NoSelect` container is not a mailbox: it holds no messages, so it
         // is skipped by LIST rather than selected (the server would reject the
         // SELECT). Any *other* SELECT failure below is a genuine error.
@@ -236,8 +288,39 @@ impl SyncService for ImapSync {
             .cloned()
             .collect();
         to_sync.sort_by_key(|folder| sync_order(folder.kind).unwrap_or(usize::MAX));
+        // Inbox and Sent sync every pass; other folders (Drafts, Trash, Spam,
+        // All Mail, adopted folders) every `secondary_folder_secs`, since
+        // each costs round trips on every pass and their changes rarely matter
+        // within minutes. A new or requested folder always syncs.
+        let now = unix_now();
+        let secondary_every = request
+            .secondary_folder_secs
+            .map_or(DEFAULT_SECONDARY_FOLDER_SECS, |secs| {
+                i64::try_from(secs).unwrap_or(i64::MAX)
+            });
+        to_sync.retain(|folder| {
+            matches!(folder.kind, FolderKind::Inbox | FolderKind::Sent)
+                || state.requested.iter().any(|name| name == &folder.name)
+                || state.progress(&folder.name).is_none_or(|progress| {
+                    now.saturating_sub(progress.synced_at) >= secondary_every
+                })
+        });
 
-        for folder in to_sync {
+        // One mailbox per page, in engine order (Inbox first). Each page
+        // commits on its own, so the Inbox is visible before the slower
+        // folders are read, and the account gate is free between pages.
+        if state.pass_done.is_empty() || now.saturating_sub(state.pass_started) > PASS_STALE_SECS {
+            state.pass_done.clear();
+            state.pass_started = now;
+        }
+        self.listed = Some((state.pass_started, folders.clone()));
+        let pending: Vec<RemoteFolder> = to_sync
+            .into_iter()
+            .filter(|folder| !state.pass_done.contains(&folder.name))
+            .collect();
+        let has_more = pending.len() > 1;
+
+        for folder in pending.into_iter().take(1) {
             // A long run of folders must still honor a cancel.
             ctx.ensure_active()?;
             let name = folder.name.clone();
@@ -245,11 +328,13 @@ impl SyncService for ImapSync {
             // error) must abort the page so the scheduler retries. Swallowing
             // it would report a successful sync that silently omits the
             // folder's mail.
+            let t_list = t0.elapsed();
             let folder_state = self
                 .transport
                 .select(&folder)
                 .await
                 .map_err(transport_error)?;
+            let t_select = t0.elapsed();
 
             // Report the server's total message count so the application can
             // tell whether older mail remains on the server (paging) even after
@@ -293,20 +378,31 @@ impl SyncService for ImapSync {
                         .await?
                 }
             };
+            log::debug!(
+                "imap page {name}: list {:.2}s select {:.2}s sync {:.2}s, {} known",
+                t_list.as_secs_f32(),
+                (t_select - t_list).as_secs_f32(),
+                (t0.elapsed() - t_select).as_secs_f32(),
+                progress.known.len()
+            );
             state.set_progress(progress);
+            state.requested.retain(|requested| requested != &name);
+            state.pass_done.push(name);
         }
 
-        // A requested mailbox has now either been adopted (progress recorded)
-        // or does not exist / could not be selected; either way the request is
-        // spent and a caller re-requests if it still wants the folder.
-        state.requested.clear();
+        if !has_more {
+            // The pass is complete. A requested mailbox has now either been
+            // adopted (progress recorded) or does not exist / could not be
+            // selected; either way the request is spent and a caller
+            // re-requests if it still wants the folder.
+            state.requested.clear();
+            state.pass_done.clear();
+        }
 
         Ok(ChangePage {
             changes,
             checkpoint: encode_sync_cursor(&state)?,
-            // The whole account is paged in one pass; bounding large mailboxes
-            // into multiple pages is deferred to the scheduler in F7.
-            has_more: false,
+            has_more,
         })
     }
 }
@@ -355,6 +451,9 @@ impl ImapSync {
             known,
             // Reaching UID 1 means every UID in the epoch was seen.
             snapshot_complete: from == Uid(1),
+            highest_modseq: folder_state.highest_modseq,
+            exists: folder_state.exists,
+            synced_at: unix_now(),
         })
     }
 
@@ -368,6 +467,21 @@ impl ImapSync {
         prior: MailboxProgress,
         changes: &mut Vec<MailChange>,
     ) -> Result<MailboxProgress, ProviderError> {
+        // CONDSTORE: an unchanged HIGHESTMODSEQ means no flag changed and
+        // nothing arrived. Plain CONDSTORE need not raise it for an expunge,
+        // so the message count and UIDNEXT must match too. Then the folder
+        // costs one SELECT instead of a flag fetch over every known message.
+        if prior.highest_modseq.is_some()
+            && prior.highest_modseq == folder_state.highest_modseq
+            && prior.uidnext == folder_state.uidnext
+            && prior.exists == folder_state.exists
+        {
+            return Ok(MailboxProgress {
+                synced_at: unix_now(),
+                ..prior
+            });
+        }
+
         // Fetch and report mail above the high-water mark first. Only inbox mail
         // is a new arrival worth notifying about.
         let (from, to) = delta_window(prior.uidnext, folder_state.uidnext);
@@ -391,31 +505,45 @@ impl ImapSync {
 
         // Reconcile the flags of messages we already reported. A message the
         // FETCH response no longer lists has been expunged from the mailbox and
-        // must not linger in the known set.
+        // must not linger in the known set. Only UIDs and flags cross the wire
+        // here; an idle pass used to re-download every known message's full
+        // headers just to compare flags. Full records are fetched only for the
+        // few whose flags changed.
         let mut known: Vec<KnownUid> = Vec::new();
         if !prior.known.is_empty() {
             let uids: Vec<Uid> = prior.known.iter().map(|known| Uid(known.uid)).collect();
-            let headers = self
+            let flags = self
                 .transport
-                .fetch_learning_headers(&uids)
+                .fetch_flags(&uids)
                 .await
                 .map_err(transport_error)?;
-            let returned: HashSet<u32> = headers.iter().map(|message| message.uid.0).collect();
-            for message in &headers {
-                let old = prior.known.iter().find(|known| known.uid == message.uid.0);
-                if old.is_some_and(|old| old.flags != message.flags) {
-                    // A full record, so an unmentioned flag/membership is not
-                    // erased; only a genuine flag change is emitted.
-                    changes.push(upsert(
-                        name,
-                        folder_state.uidvalidity,
-                        message.clone(),
-                        false,
-                    ));
+            let previous: std::collections::HashMap<u32, Flags> = prior
+                .known
+                .iter()
+                .map(|known| (known.uid, known.flags))
+                .collect();
+            let returned: HashSet<u32> = flags.iter().map(|(uid, _)| uid.0).collect();
+            let changed: Vec<Uid> = flags
+                .iter()
+                .filter(|(uid, flags)| previous.get(&uid.0).is_some_and(|old| old != flags))
+                .map(|(uid, _)| *uid)
+                .collect();
+            if !changed.is_empty() {
+                // A full record, so an unmentioned flag/membership is not
+                // erased; only a genuine flag change is emitted.
+                let headers = self
+                    .transport
+                    .fetch_learning_headers(&changed)
+                    .await
+                    .map_err(transport_error)?;
+                for message in headers {
+                    changes.push(upsert(name, folder_state.uidvalidity, message, false));
                 }
+            }
+            for (uid, flags) in &flags {
                 known.push(KnownUid {
-                    uid: message.uid.0,
-                    flags: message.flags,
+                    uid: uid.0,
+                    flags: *flags,
                 });
             }
             for old in &prior.known {
@@ -445,6 +573,9 @@ impl ImapSync {
             // A delta never widens what is known, so it cannot complete an
             // earlier bounded bootstrap.
             snapshot_complete: prior.snapshot_complete,
+            highest_modseq: folder_state.highest_modseq,
+            exists: folder_state.exists,
+            synced_at: unix_now(),
         })
     }
 }

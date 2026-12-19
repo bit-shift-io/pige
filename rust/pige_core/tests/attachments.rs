@@ -246,6 +246,7 @@ async fn harness(thread: &str) -> Harness {
                 uidvalidity: 1,
                 uidnext: 2,
                 exists: 1,
+                highest_modseq: None,
             },
         )]),
         bodies: HashMap::from([(
@@ -451,7 +452,7 @@ async fn save_attachment_writes_the_bytes_to_the_chosen_path() {
 }
 
 #[tokio::test]
-async fn save_all_writes_every_part_under_its_hardened_name_and_overwrites() {
+async fn save_all_writes_every_part_under_its_hardened_name_without_overwriting() {
     let _guard = TEST_LOCK.lock().await;
     let harness = harness("thread-save-all").await;
     let mut parts = extract_attachments(WITH_ATTACHMENT);
@@ -465,9 +466,14 @@ async fn save_all_writes_every_part_under_its_hardened_name_and_overwrites() {
         .await
         .expect("save all");
 
-    assert_eq!(written, vec![folder.join("evil.pdf")]);
+    // The existing file is kept; the new copy is numbered beside it.
+    assert_eq!(written, vec![folder.join("evil (1).pdf")]);
     assert_eq!(
         std::fs::read(folder.join("evil.pdf")).unwrap(),
+        b"stale copy"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("evil (1).pdf")).unwrap(),
         b"hello attachment\n"
     );
     // Nothing was written outside the chosen folder.

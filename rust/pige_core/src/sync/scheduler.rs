@@ -84,6 +84,22 @@ impl AccountScheduler {
         Ok(op.await)
     }
 
+    /// Take the account's gate for one bounded page of work, waiting for it
+    /// within `ctx`'s cancellation and deadline. The guard releases the gate
+    /// when dropped; Tokio's mutex is FIFO-fair, so an interactive operation
+    /// queued while the page ran takes the gate before the next page does.
+    pub async fn acquire_page(
+        &self,
+        ctx: &OperationContext,
+    ) -> Result<BackgroundGate, SchedulerError> {
+        let gate = self.gate(&ctx.account);
+        tokio::select! {
+            guard = gate.lock_owned() => Ok(BackgroundGate { _guard: guard }),
+            _ = ctx.cancellation.cancelled() => Err(SchedulerError::Cancelled),
+            _ = tokio::time::sleep_until(ctx.deadline) => Err(SchedulerError::Deadline),
+        }
+    }
+
     /// Try to take the account's gate for one background page. Never waits: a
     /// busy gate returns `Ok(None)`. The returned guard releases the gate when
     /// dropped, and Tokio's fair mutex hands a released gate to an already

@@ -55,6 +55,14 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        // Any change (selection, body arrival, resize, settings) may call
+        // for a different rendered HTML page.
+        let render = self.ensure_html_render();
+        Task::batch([task, render])
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Snapshot(snapshot) => self.apply_snapshot(snapshot),
             Message::Resized(size) => {
@@ -110,6 +118,17 @@ impl App {
             Message::SyncNow | Message::Refresh => {
                 return synced_with_prefetch(api::sync_all());
             }
+            Message::AutoSync => {
+                if !self.syncing() {
+                    return Task::perform(api::sync_all(), Message::AutoSynced);
+                }
+            }
+            Message::AutoSynced(result) => {
+                if let Ok(snapshot) = result {
+                    self.apply_snapshot(snapshot);
+                    return prefetch_task();
+                }
+            }
             Message::Synced(result) => match result {
                 Ok(snapshot) => {
                     self.apply_snapshot(snapshot);
@@ -157,18 +176,38 @@ impl App {
                 // path. The automatic open path stays silent when offline: a
                 // failed STORE must not raise a snackbar the user did not ask
                 // for, and the next sync reconciles flags from the server.
+                // The delay lets a quick skim through the list leave mail
+                // unread: `MarkOpenedRead` only applies if the thread is
+                // still the one open when it fires.
                 let mark_thread = thread_id.clone();
                 let mark_read = Task::perform(
                     async move {
                         tokio::time::sleep(Duration::from_secs(1)).await;
-                        match api::set_read(&mark_thread, true).await {
-                            Ok(snapshot) => Message::Snapshot(snapshot),
-                            Err(_) => Message::Noop,
-                        }
+                        mark_thread
                     },
-                    |message| message,
+                    Message::MarkOpenedRead,
                 );
                 return Task::batch([open, mark_read]);
+            }
+            Message::Shortcut(key, modifiers) => return self.shortcut(key, modifiers),
+            Message::LoadBody(message) => {
+                return snapshot_task(async move { api::load_message_body(&message).await });
+            }
+            Message::MarkOpenedRead(thread_id) => {
+                let still_open = self
+                    .snapshot
+                    .selected_conversation
+                    .as_ref()
+                    .is_some_and(|detail| detail.thread_id == thread_id);
+                if still_open {
+                    return Task::perform(
+                        async move { api::set_read(&thread_id, true).await },
+                        |result| match result {
+                            Ok(snapshot) => Message::Snapshot(snapshot),
+                            Err(_) => Message::Noop,
+                        },
+                    );
+                }
             }
             Message::ToggleEarlier => self.reader_expanded = !self.reader_expanded,
             Message::ConversationBack => return self.reader_back(),
@@ -298,6 +337,27 @@ impl App {
                 }
             }
             Message::OpenUrl(url) => {
+                // mailto links compose in pige rather than another mail app.
+                let account = self
+                    .snapshot
+                    .selected_conversation
+                    .as_ref()
+                    .map(|detail| detail.account_id.clone())
+                    .or_else(|| self.selected_account.clone())
+                    .or_else(|| self.snapshot.accounts.first().map(|a| a.id.clone()));
+                if let Some(account) = account
+                    && let Some(message) = pige_core::send::mailto_message(&account, &url)
+                {
+                    let origin = if self.snapshot.selected_conversation.is_some() {
+                        ComposeOrigin::Reader
+                    } else {
+                        ComposeOrigin::List
+                    };
+                    return Task::done(Message::ComposeLoaded(
+                        origin,
+                        Ok(ComposeSeed { id: None, message }),
+                    ));
+                }
                 if let Err(error) = api::open_url(&url) {
                     return self.show_toast(error);
                 }
@@ -866,8 +926,12 @@ impl App {
                     }
                 }
             }
-            Message::Reply => return self.reply_or_forward(true),
-            Message::Forward => return self.reply_or_forward(false),
+            Message::Reply => return self.reply_or_forward(ReplyKind::Reply),
+            Message::ReplyAll => return self.reply_or_forward(ReplyKind::ReplyAll),
+            Message::Forward => return self.reply_or_forward(ReplyKind::Forward),
+            Message::MarkAllRead => {
+                return snapshot_task(async move { api::mark_all_read().await });
+            }
             Message::ComposeLoaded(origin, result) => match result {
                 Ok(seed) => {
                     self.drawer_open = false;
@@ -1012,6 +1076,11 @@ impl App {
                 }
             }
             Message::ComposeClose | Message::ComposeBack => return self.close_compose(),
+            Message::ComposeShowCcBcc => {
+                if let Some(compose) = self.compose.as_mut() {
+                    compose.show_cc_bcc = true;
+                }
+            }
             Message::ComposeCollapseToggled => {
                 self.compose_collapsed = !self.compose_collapsed;
             }
@@ -1293,6 +1362,18 @@ impl App {
                 }
             }
             Message::SettingsListStyleChanged(style) => self.settings.list_style = style,
+            Message::SettingsHtmlEngineChanged(engine) => self.settings.html_engine = engine,
+            Message::WindowScale(scale) => {
+                if scale.is_finite() && scale > 0.0 {
+                    self.html.window_scale = Some(scale);
+                }
+            }
+            Message::HtmlRendered(key, result) => return self.apply_html_render(key, result),
+            Message::HtmlTap(page, x, y) => return self.html_tap(page, x, y),
+            Message::HtmlToggleSimplified(message) => self.toggle_simplified(message),
+            Message::HtmlLoadRemote(message) => {
+                self.html.remote.insert(message);
+            }
             Message::SettingsSave => {
                 let minutes = self
                     .settings_sync
@@ -1389,7 +1470,7 @@ impl App {
     }
 
     /// Build a reply or forward prefill from the open conversation.
-    fn reply_or_forward(&mut self, reply: bool) -> Task<Message> {
+    fn reply_or_forward(&mut self, kind: ReplyKind) -> Task<Message> {
         let Some(thread_id) = self
             .snapshot
             .selected_conversation
@@ -1400,10 +1481,10 @@ impl App {
         };
         Task::perform(
             async move {
-                if reply {
-                    api::compose_reply(&thread_id)
-                } else {
-                    api::compose_forward(&thread_id)
+                match kind {
+                    ReplyKind::Reply => api::compose_reply(&thread_id),
+                    ReplyKind::ReplyAll => api::compose_reply_all(&thread_id),
+                    ReplyKind::Forward => api::compose_forward(&thread_id),
                 }
             },
             |result| {
@@ -1428,8 +1509,8 @@ impl App {
     /// Close the compose surface. A non-empty form is saved as a draft through
     /// the normal save path so typed text is not silently discarded; the
     /// surface stays open until the save result arrives. An empty form closes
-    /// immediately, and a form whose recipients do not parse is dropped rather
-    /// than reported on close.
+    /// immediately, and a form whose recipients do not parse stays open with a
+    /// notice instead of being dropped.
     fn close_compose(&mut self) -> Task<Message> {
         let Some(compose) = self.compose.as_ref() else {
             return Task::none();
@@ -1466,8 +1547,14 @@ impl App {
                     ),
                 }
             }
-            Err(_) => {
-                self.dismiss_compose();
+            Err(error) => {
+                // Never drop typed text: keep the composer open and say what
+                // stops the save. Discard is still available to throw it away.
+                if let Some(compose) = self.compose.as_mut() {
+                    compose.notice = Some(format!(
+                        "{error}. Fix the recipient to save this draft, or discard it."
+                    ));
+                }
                 Task::none()
             }
         }
@@ -1517,6 +1604,79 @@ impl App {
         }
     }
 
+    /// Desktop keyboard shortcuts. Only keys no widget consumed arrive here,
+    /// so typing in a field never triggers them.
+    fn shortcut(
+        &mut self,
+        key: iced::keyboard::Key,
+        modifiers: iced::keyboard::Modifiers,
+    ) -> Task<Message> {
+        use iced::keyboard::Key;
+        use iced::keyboard::key::Named;
+        if modifiers.command() && matches!(key, Key::Named(Named::Enter)) && self.compose.is_some()
+        {
+            return Task::done(Message::ComposeSend);
+        }
+        if modifiers.command() || modifiers.alt() {
+            return Task::none();
+        }
+        if matches!(key, Key::Named(Named::Escape)) {
+            return Task::done(Message::Back);
+        }
+        // The rest act on the list and reader, not over the composer.
+        if self.compose.is_some() {
+            return Task::none();
+        }
+        let reading = self.snapshot.selected_conversation.is_some();
+        let message = match key.as_ref() {
+            Key::Character("c") => Message::Compose,
+            Key::Character("/") => Message::OpenSearch,
+            Key::Character("j") => return self.step_conversation(1),
+            Key::Character("k") => return self.step_conversation(-1),
+            Key::Character("r") if reading => Message::Reply,
+            Key::Character("a") if reading => Message::ReplyAll,
+            Key::Character("f") if reading => Message::Forward,
+            Key::Character("e") if reading => Message::ArchiveConversation,
+            Key::Character("#") if reading => Message::TrashConversation,
+            Key::Named(Named::Delete) if reading => Message::TrashConversation,
+            Key::Character("u") if reading => Message::MarkUnread,
+            _ => return Task::none(),
+        };
+        Task::done(message)
+    }
+
+    /// Open the next (`step > 0`) or previous conversation in the list.
+    fn step_conversation(&mut self, step: isize) -> Task<Message> {
+        let threads: Vec<ThreadId> = if self.search.trim().is_empty() {
+            self.snapshot
+                .conversations
+                .iter()
+                .map(|row| row.thread_id.clone())
+                .collect()
+        } else {
+            self.search_results
+                .iter()
+                .map(|hit| hit.thread_id.clone())
+                .collect()
+        };
+        if threads.is_empty() {
+            return Task::none();
+        }
+        let current = self
+            .snapshot
+            .selected_conversation
+            .as_ref()
+            .and_then(|detail| threads.iter().position(|id| *id == detail.thread_id));
+        let next = match current {
+            Some(index) => index.saturating_add_signed(step).min(threads.len() - 1),
+            None => 0,
+        };
+        if current == Some(next) {
+            return Task::none();
+        }
+        Task::done(Message::OpenConversation(threads[next].clone()))
+    }
+
     /// Run the current query on the API's blocking search path. An empty query
     /// deliberately skips SQLite: the list falls back to recent mail.
     fn run_search(&mut self) -> Task<Message> {
@@ -1553,7 +1713,9 @@ impl App {
         };
         // The spinner animates while a body loads and while any sync runs (the
         // list app bar shows it in place of the refresh button).
-        let spinning = self.syncing()
+        // Each tick rebuilds the whole view, so the small toolbar spinner a
+        // long sync shows ticks at half the rate of the reader's body spinner.
+        let reader_spinning = self.html.pending.is_some()
             || self
                 .snapshot
                 .selected_conversation
@@ -1563,13 +1725,25 @@ impl App {
                         .iter()
                         .any(|m| matches!(m.body, Some(api::MessageBody::Loading)))
                 });
+        let spin_every = if reader_spinning {
+            Some(Duration::from_millis(80))
+        } else if self.syncing() {
+            Some(Duration::from_millis(160))
+        } else {
+            None
+        };
         Subscription::batch([
-            if spinning {
-                iced::time::every(Duration::from_millis(80)).map(|_| Message::Spin)
-            } else {
-                Subscription::none()
+            match spin_every {
+                Some(every) => iced::time::every(every).map(|_| Message::Spin),
+                None => Subscription::none(),
             },
             window::resize_events().map(|(_, size)| Message::Resized(size)),
+            iced::keyboard::listen().filter_map(|event| match event {
+                iced::keyboard::Event::KeyPressed { key, modifiers, .. } => {
+                    Some(Message::Shortcut(key, modifiers))
+                }
+                _ => None,
+            }),
             system_theme,
             // Edge-to-edge is mandatory on Android 15+. The window covers the
             // whole screen, so the root view pads by these insets to stay clear
@@ -1580,6 +1754,14 @@ impl App {
             iced_android::system_scale().map(Message::SystemScale),
             Subscription::run(core_events),
             iced::time::every(Duration::from_secs(30)).map(|_| Message::Tick),
+            // Android's WorkManager owns periodic sync there; the desktop has
+            // no OS scheduler, so the running app syncs on the same interval.
+            if cfg!(not(target_os = "android")) && self.settings.background_sync {
+                let minutes = u64::from(self.settings.sync_minutes.max(1));
+                iced::time::every(Duration::from_secs(minutes * 60)).map(|_| Message::AutoSync)
+            } else {
+                Subscription::none()
+            },
             // Only poll for the scrollbar fade while a scroll is still recent.
             if self.scroll_last.is_some() {
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::ScrollTick)
@@ -1854,7 +2036,7 @@ pub(crate) fn synced_with_prefetch(
     Task::perform(future, Message::Synced)
 }
 
-fn prefetch_task() -> Task<Message> {
+pub(crate) fn prefetch_task() -> Task<Message> {
     Task::perform(api::prefetch_bodies(), |_| Message::Noop)
 }
 
@@ -2085,6 +2267,14 @@ fn core_events() -> impl iced::futures::Stream<Item = Message> {
             }
         },
     )
+}
+
+/// Which compose prefill the reader asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyKind {
+    Reply,
+    ReplyAll,
+    Forward,
 }
 
 #[cfg(test)]

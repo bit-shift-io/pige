@@ -159,6 +159,7 @@ pub async fn run_suite(factory: impl ProviderTestHarness) {
         let request = SyncRequest {
             cursor: Some(cursor.clone()),
             initial_limit: 5,
+            secondary_folder_secs: None,
         };
         match session
             .sync_service()

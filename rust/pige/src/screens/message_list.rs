@@ -38,6 +38,13 @@ pub fn list_pane<'a>(
             Message::SyncNow,
         ));
     }
+    if has_unread(app) && !drafts_selected(app) && !search::is_active(app) {
+        actions.push(components::icon_button(
+            icons::DONE_ALL,
+            "Mark all read",
+            Message::MarkAllRead,
+        ));
+    }
     actions.push(components::icon_button(
         icons::SEARCH,
         "Search",
@@ -243,6 +250,24 @@ fn draft_rows<'a>(
             .into()
     } else {
         rows.into()
+    }
+}
+
+/// Whether the current view has anything for "Mark all read" to do: an unread
+/// row on screen, or an unread count on the selected folder (older unread mail
+/// may be below the loaded page).
+fn has_unread(app: &App) -> bool {
+    if app.snapshot.conversations.iter().any(|row| row.unread) {
+        return true;
+    }
+    match &app.snapshot.selected_folder {
+        Some(id) => app
+            .snapshot
+            .sections
+            .iter()
+            .flat_map(|section| section.folders.iter())
+            .any(|folder| &folder.id == id && folder.unread > 0),
+        None => app.snapshot.unified_inbox_unread > 0,
     }
 }
 

@@ -112,6 +112,7 @@ fn empty_inbox_transport() -> FakeTransport {
                 uidvalidity: 1,
                 uidnext: 1,
                 exists: 0,
+                highest_modseq: None,
             },
         )]),
         ..FakeTransport::default()

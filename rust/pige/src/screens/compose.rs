@@ -191,6 +191,8 @@ pub struct ComposeState {
     pub delivery: DeliveryState,
     /// Monotonic identity for debounced delivery previews.
     pub delivery_generation: u64,
+    /// Cc and Bcc lines are hidden until asked for, or while either holds text.
+    pub show_cc_bcc: bool,
 }
 
 impl ComposeState {
@@ -214,6 +216,7 @@ impl ComposeState {
             pending_selection: None,
             delivery: DeliveryState::Unknown,
             delivery_generation: 0,
+            show_cc_bcc: false,
         }
     }
 
@@ -237,6 +240,7 @@ impl ComposeState {
             pending_selection: None,
             delivery: DeliveryState::Unknown,
             delivery_generation: 0,
+            show_cc_bcc: false,
         }
     }
 
@@ -308,6 +312,12 @@ impl ComposeState {
             DeliveryState::Blocked(error) => Some(error.as_str()),
             _ => None,
         }
+    }
+
+    /// Whether the Cc and Bcc lines show: asked for, or already filled
+    /// (a reply-all or a reopened draft).
+    pub fn shows_cc_bcc(&self) -> bool {
+        self.show_cc_bcc || !self.cc.trim().is_empty() || !self.bcc.trim().is_empty()
     }
 
     fn field_value(&self, field: ComposeField) -> &str {
@@ -755,7 +765,7 @@ fn validate_email(email: &str) -> Result<(), String> {
 /// The compose surface. Full-screen on compact widths; on wider windows the
 /// shell places it in the reader pane slot as a navigation step. Back returns
 /// to the pane the composer was opened from, saving a non-empty form first.
-pub fn screen<'a>(_app: &'a App, compose: &'a ComposeState) -> Element<'a, Message> {
+pub fn screen<'a>(app: &'a App, compose: &'a ComposeState) -> Element<'a, Message> {
     let palette = theme::active();
     let leading = Some(components::icon_button(
         icons::ARROW_BACK,
@@ -766,6 +776,7 @@ pub fn screen<'a>(_app: &'a App, compose: &'a ComposeState) -> Element<'a, Messa
     let page = column![
         components::app_bar(compose.title(), leading, Vec::new()),
         components::scroller(form(
+            app,
             compose,
             Length::Fixed(palette.metrics.compose_body_height)
         )),
@@ -818,7 +829,7 @@ pub fn docked_screen<'a>(app: &'a App, compose: &'a ComposeState) -> Element<'a,
     ));
     let page = column![
         components::app_bar(compose.title(), leading, vec![collapse]),
-        components::scroller(form(compose, Length::Fill)),
+        components::scroller(form(app, compose, Length::Fill)),
         action_bar(compose),
     ]
     .spacing(0)
@@ -852,17 +863,43 @@ fn collapsed_title(compose: &ComposeState) -> String {
     }
 }
 
-fn form<'a>(compose: &'a ComposeState, body_height: Length) -> Element<'a, Message> {
+fn form<'a>(app: &'a App, compose: &'a ComposeState, body_height: Length) -> Element<'a, Message> {
     let palette = theme::active();
-    let mut fields = column![].spacing(palette.space.md).width(Fill);
+    let from = app
+        .snapshot
+        .accounts
+        .iter()
+        .find(|account| account.id == compose.account_id)
+        .map(|account| account.email.clone());
+    let mut fields = column![].spacing(0).width(Fill);
+    if let Some(from) = from {
+        fields = fields.push(components::compose_line(
+            Some("From"),
+            components::styled_text(from, palette.role(TextRole::BodyLarge), palette.on_surface)
+                .into(),
+            None,
+        ));
+    }
+    let show_cc_bcc = compose.shows_cc_bcc();
     for field in [ComposeField::To, ComposeField::Cc, ComposeField::Bcc] {
-        fields = fields.push(recipient_field_with_suggestions(compose, field));
+        if field != ComposeField::To && !show_cc_bcc {
+            continue;
+        }
+        // Gmail's chevron on the To line opens Cc and Bcc.
+        let trailing = (field == ComposeField::To && !show_cc_bcc).then(|| {
+            components::icon_button(icons::EXPAND_MORE, "Add Cc and Bcc", Message::ComposeShowCcBcc)
+        });
+        fields = fields.push(components::compose_line(
+            Some(field.label()),
+            recipient_field_with_suggestions(compose, field),
+            trailing,
+        ));
         if let Some(panel) = suggestion_panel_for(compose, field) {
             fields = fields.push(panel);
         }
     }
     if let Some(notice) = delivery_notice(&compose.delivery) {
-        fields = fields.push(components::styled_text(
+        fields = fields.push(note(components::styled_text(
             notice.message,
             palette.role(TextRole::BodyMedium),
             if notice.warning {
@@ -872,36 +909,47 @@ fn form<'a>(compose: &'a ComposeState, body_height: Length) -> Element<'a, Messa
             } else {
                 palette.on_surface_variant
             },
-        ));
+        )));
     }
     fields = fields
-        .push(components::text_field(
-            "Subject",
-            &compose.subject,
-            |value| Message::ComposeField(ComposeField::Subject, value),
+        .push(components::compose_line(
+            None,
+            components::line_input("Subject", &compose.subject, |value| {
+                Message::ComposeField(ComposeField::Subject, value)
+            }),
+            None,
         ))
         .push(components::text_area(
-            "Message",
+            "Compose email",
             &compose.body,
             body_height,
             Message::ComposeBody,
         ));
 
     if let Some(notice) = &compose.notice {
-        fields = fields.push(components::styled_text(
+        fields = fields.push(note(components::styled_text(
             notice.clone(),
             palette.role(TextRole::BodyMedium),
             palette.error,
-        ));
+        )));
     }
     if compose.busy {
-        fields = fields.push(components::styled_text(
+        fields = fields.push(note(components::styled_text(
             "Working…",
             palette.role(TextRole::BodyMedium),
             palette.on_surface_variant,
-        ));
+        )));
     }
     fields.into()
+}
+
+/// A status line under the compose lines, inset like their content.
+fn note<'a>(text: iced::widget::Text<'a>) -> Element<'a, Message> {
+    let palette = theme::active();
+    container(text)
+        .width(Fill)
+        .padding([palette.space.xs, palette.space.lg])
+        .into()
 }
 
 fn recipient_field_with_suggestions<'a>(
@@ -938,7 +986,7 @@ fn recipient_field_with_suggestions<'a>(
         });
 
     components::recipient_field(
-        field.label(),
+        "",
         compose.field_value(field),
         move |value| Message::ComposeField(field, value),
         move |caret| Message::ComposeCaret(field, caret),
@@ -1010,6 +1058,17 @@ fn action_buttons<'a>(compose: &'a ComposeState) -> Vec<Element<'a, Message>> {
 mod tests {
     use super::*;
     use pige_core::api::{RecipientSuggestion, SuggestionSource};
+
+    #[test]
+    fn cc_bcc_hide_until_asked_or_filled() {
+        let mut compose = ComposeState::new(pige_core::account::AccountId("acc".into()));
+        assert!(!compose.shows_cc_bcc());
+        compose.cc = "a@example.com".into();
+        assert!(compose.shows_cc_bcc(), "a filled Cc must stay visible");
+        compose.cc.clear();
+        compose.show_cc_bcc = true;
+        assert!(compose.shows_cc_bcc());
+    }
 
     #[test]
     fn compose_screen_builds_for_the_pane_and_the_full_screen() {

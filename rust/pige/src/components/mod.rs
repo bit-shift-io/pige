@@ -32,6 +32,7 @@ pub mod dialog;
 pub mod edge_strip;
 pub mod elastic_scroll;
 pub mod fields;
+pub mod html_page;
 pub mod label;
 pub mod menu;
 pub mod pull_refresh;
@@ -46,7 +47,7 @@ pub use buttons::{ButtonVariant, button, button_maybe, floating_action_button, i
 pub use chips::{attachment_chip, chip, format_size};
 pub use chrome::{app_bar, app_bar_actions, empty_state, toast};
 pub use dialog::{dialog, dialog_sized};
-pub use fields::{password_field, search_field, text_area, text_field};
+pub use fields::{compose_line, line_input, password_field, search_field, text_area, text_field};
 pub use menu::{MenuAnchor, MenuItem, menu, menu_overlay};
 pub use recipient_suggestions::{SuggestionNavigation, recipient_field, suggestion_panel};
 pub use rows::{
