@@ -292,7 +292,7 @@ fn folder_empty_copy(app: &App) -> (String, String) {
     if app.snapshot.accounts.is_empty() {
         return (
             "No accounts yet".to_string(),
-            "Use Add account in the navigation rail to connect your first mailbox.".to_string(),
+            "Open Settings, then Accounts, to connect your first mailbox.".to_string(),
         );
     }
     if let pige_core::api::SyncStatus::Error(error) = &app.snapshot.status {

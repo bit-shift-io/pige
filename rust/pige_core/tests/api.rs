@@ -268,6 +268,22 @@ async fn account_colors_are_persisted_and_exposed_in_snapshots() {
         .expect("read config")
         .expect("config exists");
     assert_eq!(document.accounts[0].color.as_deref(), Some(chosen));
+
+    // "No colour" is a supported choice and survives a reload.
+    let snapshot = api::set_account_color(&id, pige_core::account::NO_ACCOUNT_COLOR)
+        .await
+        .expect("clear colour");
+    assert_eq!(
+        snapshot.accounts[0].color,
+        pige_core::account::NO_ACCOUNT_COLOR
+    );
+    let document = pige_core::config::load(&path)
+        .expect("read config")
+        .expect("config exists");
+    assert_eq!(
+        document.accounts[0].color.as_deref(),
+        Some(pige_core::account::NO_ACCOUNT_COLOR)
+    );
 }
 
 #[tokio::test]

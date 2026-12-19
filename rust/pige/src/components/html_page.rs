@@ -116,7 +116,11 @@ struct Pinch {
 
 impl State {
     fn user_zoom(&self) -> f32 {
-        if self.user_zoom > 0.0 { self.user_zoom } else { 1.0 }
+        if self.user_zoom > 0.0 {
+            self.user_zoom
+        } else {
+            1.0
+        }
     }
 
     fn finger(&mut self, id: touch::Finger, position: Point) {
@@ -130,7 +134,10 @@ impl State {
         let [(_, a), (_, b), ..] = self.fingers.as_slice() else {
             return None;
         };
-        Some((a.distance(*b), Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)))
+        Some((
+            a.distance(*b),
+            Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0),
+        ))
     }
 }
 
@@ -164,7 +171,8 @@ impl HtmlPage<'_> {
         let fit = self.fit(bounds.width).max(f32::EPSILON);
         state.user_zoom = user_zoom.clamp(1.0, (MAX_ZOOM / fit).max(1.0));
         let zoom = self.zoom(state, bounds.width);
-        state.pan_x = (page_x * zoom - (anchor.x - bounds.x)).clamp(0.0, self.max_pan(state, bounds));
+        state.pan_x =
+            (page_x * zoom - (anchor.x - bounds.x)).clamp(0.0, self.max_pan(state, bounds));
     }
 }
 

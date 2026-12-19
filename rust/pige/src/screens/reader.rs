@@ -488,22 +488,22 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
                 }
             }
             crate::html_render::HtmlView::Simplified => {
-            let Some(MessageBody::Document(document)) = &latest.body else {
-                unreachable!()
-            };
-            if let Some(bar) = simplified_bar(app, latest) {
-                content = content.push(bar);
-            }
-            let rendered = html_view::render_document(document, Message::OpenUrl);
-            let mut body = column![].spacing(palette.space.xs).width(Fill);
-            for element in rendered {
-                body = body.push(element);
-            }
-            content = content.push(
-                container(body)
-                    .width(Fill)
-                    .padding([palette.space.xs, palette.space.lg]),
-            );
+                let Some(MessageBody::Document(document)) = &latest.body else {
+                    unreachable!()
+                };
+                if let Some(bar) = simplified_bar(app, latest) {
+                    content = content.push(bar);
+                }
+                let rendered = html_view::render_document(document, Message::OpenUrl);
+                let mut body = column![].spacing(palette.space.xs).width(Fill);
+                for element in rendered {
+                    body = body.push(element);
+                }
+                content = content.push(
+                    container(body)
+                        .width(Fill)
+                        .padding([palette.space.xs, palette.space.lg]),
+                );
             }
         },
         ReaderBody::TooLarge => {
@@ -617,7 +617,11 @@ fn simplified_bar<'a>(app: &'a App, latest: &'a MessageSummary) -> Option<Elemen
     }
     bar = bar.push(space::horizontal());
     bar = bar.push(components::chip(
-        if failure.is_some() { "Try again" } else { "Original view" },
+        if failure.is_some() {
+            "Try again"
+        } else {
+            "Original view"
+        },
         false,
         Message::HtmlToggleSimplified(latest.id.clone()),
     ));
@@ -844,7 +848,6 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
         })
         .into()
 }
-
 
 #[cfg(test)]
 mod tests {

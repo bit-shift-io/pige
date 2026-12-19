@@ -83,11 +83,14 @@ pub fn engine_for(setting: HtmlEngine) -> Option<pige_render::Engine> {
 impl App {
     /// Device pixels per logical point for rendered pages.
     fn render_scale(&self) -> f32 {
-        let window = self.html.window_scale.unwrap_or(if cfg!(target_os = "android") {
-            2.5
-        } else {
-            1.0
-        });
+        let window = self
+            .html
+            .window_scale
+            .unwrap_or(if cfg!(target_os = "android") {
+                2.5
+            } else {
+                1.0
+            });
         (window * self.scale).clamp(1.0, 3.0)
     }
 
@@ -151,7 +154,12 @@ impl App {
         let Some(wanted) = self.wanted_html() else {
             return Task::none();
         };
-        if self.html.shown.as_ref().is_some_and(|(key, _)| *key == wanted) {
+        if self
+            .html
+            .shown
+            .as_ref()
+            .is_some_and(|(key, _)| *key == wanted)
+        {
             return Task::none();
         }
         if self.html.pending.is_some() {
@@ -201,8 +209,7 @@ impl App {
 
     /// Resolve a tap on a page to a link, off the UI thread.
     pub(crate) fn html_tap(&self, page: pige_render::PageId, x: f32, y: f32) -> Task<Message> {
-        let Some((_, outcome)) = self.html.shown.as_ref().filter(|(_, o)| o.page.id == page)
-        else {
+        let Some((_, outcome)) = self.html.shown.as_ref().filter(|(_, o)| o.page.id == page) else {
             return Task::none();
         };
         // Measured boxes answer most taps without a round trip.
@@ -286,7 +293,10 @@ mod tests {
         .expect("render");
         assert!(rendered.css_height > 150, "{rendered:?}");
         assert!(
-            rendered.links.iter().any(|l| l.href == "https://shop.example/buy"),
+            rendered
+                .links
+                .iter()
+                .any(|l| l.href == "https://shop.example/buy"),
             "{:?}",
             rendered.links
         );

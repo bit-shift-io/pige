@@ -887,7 +887,11 @@ fn form<'a>(app: &'a App, compose: &'a ComposeState, body_height: Length) -> Ele
         }
         // Gmail's chevron on the To line opens Cc and Bcc.
         let trailing = (field == ComposeField::To && !show_cc_bcc).then(|| {
-            components::icon_button(icons::EXPAND_MORE, "Add Cc and Bcc", Message::ComposeShowCcBcc)
+            components::icon_button(
+                icons::EXPAND_MORE,
+                "Add Cc and Bcc",
+                Message::ComposeShowCcBcc,
+            )
         });
         fields = fields.push(components::compose_line(
             Some(field.label()),

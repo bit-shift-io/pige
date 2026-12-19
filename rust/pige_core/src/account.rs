@@ -103,9 +103,15 @@ pub fn default_account_color(sort_order: i64) -> &'static str {
     ACCOUNT_COLORS[index]
 }
 
-/// Whether `color` is one of the supported accent colours.
+/// The stored choice for an account drawn without an accent colour (no strip
+/// on its message rows). Not a hex colour, so the UI's colour parse yields
+/// none.
+pub const NO_ACCOUNT_COLOR: &str = "none";
+
+/// Whether `color` is one of the supported accent colours, or
+/// [`NO_ACCOUNT_COLOR`].
 pub fn is_supported_account_color(color: &str) -> bool {
-    ACCOUNT_COLORS.contains(&color)
+    color == NO_ACCOUNT_COLOR || ACCOUNT_COLORS.contains(&color)
 }
 
 /// The typed backend that owns an account's mailboxes, mail, and submission.

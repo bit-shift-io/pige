@@ -66,7 +66,9 @@ pub fn compose_line<'a>(
 ) -> Element<'a, Message> {
     let palette = theme::active();
     let label_style = palette.role(TextRole::BodyLarge);
-    let mut line = iced::widget::row![].spacing(palette.space.md).align_y(Alignment::Center);
+    let mut line = iced::widget::row![]
+        .spacing(palette.space.md)
+        .align_y(Alignment::Center);
     if let Some(label) = label {
         line = line.push(styled_text(label, label_style, palette.on_surface_variant));
     }

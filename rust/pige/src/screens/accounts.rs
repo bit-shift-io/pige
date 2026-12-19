@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use iced::widget::{button, column, container, row, space, stack};
 use iced::{Alignment, Element, Fill};
 use pige_core::account::{
-    ACCOUNT_COLORS, Account, AccountId, Security,
+    ACCOUNT_COLORS, Account, AccountId, NO_ACCOUNT_COLOR, Security,
     presets::{ProviderPreset, detect, preset},
 };
 use pige_core::api::{AccountInput, AccountSummary, ModelSnapshot};
@@ -532,7 +532,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
     let palette = theme::active();
     let leading = Some(components::icon_button(
         icons::ARROW_BACK,
-        "Back to mail",
+        "Back",
         Message::CloseAccounts,
     ));
     let actions = if app.accounts.form.is_none() {
@@ -615,10 +615,17 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
 fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
     let palette = theme::active();
     if app.snapshot.accounts.is_empty() {
-        return components::empty_state(
-            "No accounts yet",
-            "Add your first mailbox to start syncing mail.",
-        );
+        return column![
+            components::empty_state(
+                "No accounts yet",
+                "Add your first mailbox to start syncing mail.",
+            ),
+            add_account_button(),
+        ]
+        .spacing(palette.space.lg)
+        .align_x(Alignment::Center)
+        .width(Fill)
+        .into();
     }
     let google_available = app
         .snapshot
@@ -646,15 +653,37 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
             other => other,
         };
 
-        let header = row![
+        // The address on its own line so a long one never crowds the
+        // buttons; Edit and Remove sit together at the bottom of the card.
+        let header = column![
             styled(
                 account.email.clone(),
-                TextRole::BodyMedium,
-                palette.on_surface_variant,
-            )
+                TextRole::BodyLarge,
+                palette.on_surface,
+            ),
+            row![
+                styled(
+                    provider_label,
+                    TextRole::LabelMedium,
+                    palette.on_surface_variant
+                ),
+                styled(
+                    account.unavailable_reason.clone().unwrap_or_default(),
+                    TextRole::LabelMedium,
+                    palette.error,
+                )
+                .width(Fill),
+            ]
+            .spacing(palette.space.sm)
             .width(Fill),
+        ]
+        .spacing(palette.space.xs)
+        .width(Fill);
+
+        let manage_row = row![
+            space().width(Fill),
             components::button(
-                "Edit",
+                "Edit settings",
                 ButtonVariant::Outlined,
                 Message::AccountEdit(account.id.clone()),
             ),
@@ -681,19 +710,6 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
         ]
         .spacing(palette.space.sm)
         .align_y(Alignment::End)
-        .width(Fill);
-
-        let provider_row = row![
-            styled(provider_label, TextRole::LabelMedium, palette.on_surface),
-            styled(
-                account.unavailable_reason.clone().unwrap_or_default(),
-                TextRole::LabelMedium,
-                palette.error,
-            )
-            .width(Fill),
-        ]
-        .spacing(palette.space.sm)
-        .align_y(Alignment::Center)
         .width(Fill);
 
         let mut google_actions = row![].spacing(palette.space.sm).align_y(Alignment::Center);
@@ -763,11 +779,11 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
         list = list.push(
             container(
                 column![
-                    label_row,
                     header,
-                    provider_row,
+                    label_row,
+                    color_picker(account),
                     google_actions,
-                    color_picker(account)
+                    manage_row,
                 ]
                 .spacing(palette.space.sm),
             )
@@ -781,7 +797,62 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
             }),
         );
     }
-    list.into()
+    list = list.push(add_account_button());
+    container(list)
+        .width(Fill)
+        .padding([palette.space.lg, palette.space.lg])
+        .into()
+}
+
+/// The page's own "Add account" action, below the accounts (the app bar's +
+/// does the same).
+fn add_account_button<'a>() -> Element<'a, Message> {
+    components::button("Add account", ButtonVariant::Outlined, Message::AccountNew)
+}
+
+/// The "no colour" choice: an empty outlined swatch, checked when the account
+/// has no accent colour.
+fn no_color_swatch<'a>(account: &'a AccountSummary) -> Element<'a, Message> {
+    let palette = theme::active();
+    let selected = account.color == NO_ACCOUNT_COLOR;
+    let size = palette.metrics.icon_size + palette.space.xs;
+    let mark: Element<'a, Message> = if selected {
+        iced::widget::text(icons::glyph(icons::CHECK))
+            .font(icons::FONT)
+            .size(palette.metrics.small_icon_size)
+            .color(palette.on_surface_variant)
+            .into()
+    } else {
+        space().into()
+    };
+    let swatch = container(mark)
+        .width(size)
+        .height(size)
+        .center_x(size)
+        .center_y(size)
+        .style(move |_| container::Style {
+            border: iced::Border {
+                color: palette.outline,
+                width: 1.5,
+                radius: (size / 2.0).into(),
+            },
+            ..Default::default()
+        });
+    iced::widget::tooltip(
+        button(swatch)
+            .padding(0)
+            .style(|_, _| button::Style {
+                background: None,
+                ..Default::default()
+            })
+            .on_press(Message::SetAccountColor(
+                account.id.clone(),
+                NO_ACCOUNT_COLOR.to_string(),
+            )),
+        "No colour",
+        iced::widget::tooltip::Position::Top,
+    )
+    .into()
 }
 
 /// A row of palette swatches. The check mark marks the account's current
@@ -789,6 +860,7 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
 fn color_picker<'a>(account: &'a AccountSummary) -> Element<'a, Message> {
     let palette = theme::active();
     let mut swatches = row![].spacing(palette.space.sm).align_y(Alignment::Center);
+    swatches = swatches.push(no_color_swatch(account));
     for hex in ACCOUNT_COLORS {
         let selected = account.color == *hex;
         let color = theme::parse_hex_color(hex).unwrap_or(palette.primary);
@@ -825,9 +897,10 @@ fn color_picker<'a>(account: &'a AccountSummary) -> Element<'a, Message> {
         );
     }
 
+    // Swatches wrap onto a second line on narrow screens instead of clipping.
     row![
         styled("Colour", TextRole::LabelMedium, palette.on_surface_variant),
-        swatches,
+        swatches.wrap().vertical_spacing(palette.space.sm),
     ]
     .spacing(palette.space.sm)
     .align_y(Alignment::Center)
@@ -1227,18 +1300,20 @@ fn security_row<'a>(
     .into()
 }
 
+/// A neutral status line ("Account colour updated.", "sign-in was
+/// cancelled"); these are confirmations, not errors, so not error-red.
 fn notice_bar<'a>(message: &str) -> Element<'a, Message> {
     let palette = theme::active();
     container(styled(
         message.to_string(),
         TextRole::BodyMedium,
-        palette.on_error_container,
+        palette.on_secondary_container,
     ))
     .width(Fill)
     .padding([palette.space.sm, palette.space.lg])
     .style(move |_| container::Style {
-        background: Some(palette.error_container.into()),
-        text_color: Some(palette.on_error_container),
+        background: Some(palette.secondary_container.into()),
+        text_color: Some(palette.on_secondary_container),
         ..Default::default()
     })
     .into()

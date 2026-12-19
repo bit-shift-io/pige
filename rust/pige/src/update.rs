@@ -444,14 +444,8 @@ impl App {
                 Err(error) => return self.show_toast(error),
             },
             Message::OpenAccounts => {
+                // Accounts opens over Settings, so Back returns there.
                 self.drawer_open = false;
-                self.settings_open = false;
-                self.accounts_open = true;
-                self.accounts.open(&self.snapshot);
-            }
-            Message::AddAccount => {
-                self.drawer_open = false;
-                self.settings_open = false;
                 self.accounts_open = true;
                 self.accounts.open(&self.snapshot);
                 // First run goes straight to the form; afterwards the screen

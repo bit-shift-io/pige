@@ -57,7 +57,6 @@ pub struct SectionFolder {
 pub struct SectionView {
     pub account_id: AccountId,
     pub label: String,
-    pub email: String,
     pub unread: u32,
     pub folders: Vec<SectionFolder>,
 }
@@ -585,7 +584,6 @@ pub fn sections(snapshot: &ModelSnapshot, collapsed: &HashSet<AccountId>) -> Vec
         .map(|section| SectionView {
             account_id: section.account_id.clone(),
             label: section.label.clone(),
-            email: section.email.clone(),
             unread: section.unread,
             folders: if collapsed.contains(&section.account_id) {
                 Vec::new()
@@ -809,14 +807,12 @@ mod tests {
 
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].label, "Personal");
-        assert_eq!(views[0].email, "ada@example.com");
         assert_eq!(views[0].unread, 5);
         assert_eq!(views[0].folders.len(), 2);
         assert_eq!(views[0].folders[0].id, FolderId("p-inbox".into()));
         assert_eq!(views[0].folders[0].view.name, "Inbox");
         assert_eq!(views[0].folders[0].view.unread, 3);
         assert_eq!(views[1].label, "Work");
-        assert_eq!(views[1].email, "grace@example.com");
         assert_eq!(views[1].unread, 2);
         assert_eq!(views[1].folders.len(), 1);
     }

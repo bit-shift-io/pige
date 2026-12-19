@@ -89,37 +89,6 @@ pub fn horizontal_divider<'a>() -> Element<'a, Message> {
         .into()
 }
 
-/// A collapsible account header: the label, unread roll-up and the account's
-/// email underneath. The label row is the click target that toggles it.
-pub fn account_header<'a>(
-    label: &str,
-    email: &str,
-    collapsed: bool,
-    unread: u32,
-    on_toggle: crate::Message,
-) -> iced::Element<'a, crate::Message> {
-    let palette = theme::active();
-    let email_style = palette.role(TextRole::LabelMedium);
-
-    column![
-        section_header(label, collapsed, unread, on_toggle),
-        container(styled_text(
-            email.to_string(),
-            email_style,
-            palette.on_surface_variant,
-        ))
-        .width(iced::Fill)
-        .padding(iced::Padding {
-            top: 0.0,
-            right: palette.space.md,
-            bottom: palette.space.xs,
-            left: palette.space.md,
-        }),
-    ]
-    .width(iced::Fill)
-    .into()
-}
-
 /// A tappable card wrapping a leading icon, a title and a supporting line.
 /// Shared by the Settings and Advanced screens so their action rows match.
 pub fn action_card<'a>(

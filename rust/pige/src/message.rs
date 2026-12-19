@@ -242,7 +242,6 @@ pub enum Message {
     /// new mail and drafts). Routes through the same close path, so a
     /// non-empty form still auto-saves.
     ComposeBack,
-    AddAccount,
     /// The full-window settings screen was requested.
     Settings,
     /// Close the settings screen and return to mail.

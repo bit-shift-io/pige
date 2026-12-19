@@ -30,6 +30,12 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
     )];
 
     let body = column![
+        components::action_card(
+            "Accounts",
+            "Add, edit, sign in to and remove mail accounts.",
+            icons::ACCOUNT_CIRCLE,
+            Message::OpenAccounts,
+        ),
         sync_section(app),
         background_sync_section(app),
         prefetch_section(app),
@@ -37,7 +43,6 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
         theme_section(app),
         list_style_section(app),
         html_engine_section(app),
-        accounts_section(app),
         recipient_suggestions_section(app),
         components::action_card(
             "Advanced",
@@ -190,7 +195,11 @@ fn html_engine_section<'a>(app: &'a App) -> Element<'a, Message> {
     };
     let body = column![
         chips,
-        styled(help.to_string(), TextRole::LabelMedium, palette.on_surface_variant),
+        styled(
+            help.to_string(),
+            TextRole::LabelMedium,
+            palette.on_surface_variant
+        ),
     ]
     .spacing(palette.space.xs)
     .width(Fill);
@@ -230,66 +239,6 @@ fn list_style_section<'a>(app: &'a App) -> Element<'a, Message> {
     .spacing(palette.space.xs)
     .width(Fill);
     section("Message list", body.into())
-}
-
-fn accounts_section<'a>(app: &'a App) -> Element<'a, Message> {
-    let palette = theme::active();
-    let mut list = column![].spacing(palette.space.md).width(Fill);
-
-    if app.snapshot.accounts.is_empty() {
-        list = list.push(styled(
-            "No accounts yet.".to_string(),
-            TextRole::BodyMedium,
-            palette.on_surface_variant,
-        ));
-    }
-
-    for account in &app.snapshot.accounts {
-        let label = app
-            .accounts
-            .label_drafts
-            .get(&account.id)
-            .unwrap_or(&account.label);
-
-        list = list.push(
-            column![
-                styled(
-                    account.email.clone(),
-                    TextRole::LabelMedium,
-                    palette.on_surface_variant,
-                ),
-                row![
-                    components::text_field("Label", label, {
-                        let id = account.id.clone();
-                        move |value| Message::AccountLabelDraft(id.clone(), value)
-                    }),
-                    components::button(
-                        "Save",
-                        ButtonVariant::Text,
-                        Message::AccountLabelCommit(account.id.clone()),
-                    ),
-                    components::button(
-                        "Remove",
-                        ButtonVariant::Danger,
-                        Message::AccountRemove(account.id.clone()),
-                    ),
-                ]
-                .spacing(palette.space.sm)
-                .align_y(Alignment::End)
-                .width(Fill),
-            ]
-            .spacing(palette.space.sm)
-            .width(Fill),
-        );
-    }
-
-    list = list.push(components::button(
-        "Add account",
-        ButtonVariant::Outlined,
-        Message::AddAccount,
-    ));
-
-    section("Accounts", list.into())
 }
 
 fn recipient_suggestions_section<'a>(app: &'a App) -> Element<'a, Message> {

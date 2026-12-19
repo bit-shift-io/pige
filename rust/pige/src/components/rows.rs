@@ -43,7 +43,6 @@ pub enum FolderKind {
     Spam,
     Trash,
     Custom,
-    AddAccount,
     Settings,
 }
 
@@ -61,7 +60,6 @@ impl FolderKind {
             FolderKind::Spam => icons::REPORT,
             FolderKind::Trash => icons::DELETE,
             FolderKind::Custom => icons::FOLDER,
-            FolderKind::AddAccount => icons::PERSON_ADD,
             FolderKind::Settings => icons::SETTINGS,
         }
     }
@@ -400,7 +398,6 @@ mod tests {
             FolderKind::Spam,
             FolderKind::Trash,
             FolderKind::Custom,
-            FolderKind::AddAccount,
             FolderKind::Settings,
         ] {
             assert!(kind.glyph() as u32 >= 0xe000);

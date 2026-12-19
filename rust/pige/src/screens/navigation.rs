@@ -9,9 +9,9 @@ use crate::layout;
 use crate::message::Message;
 use crate::theme;
 
-/// The pinned unified-inbox entry, one collapsible group per account, then the
-/// account and settings actions. The account groups scroll; the bottom actions
-/// stay pinned.
+/// The pinned unified-inbox entry, one collapsible group per account, then
+/// Settings (which also holds account management). The account groups scroll;
+/// Settings stays pinned.
 pub fn navigation<'a>(app: &'a App) -> Element<'a, Message> {
     let palette = theme::active();
     let mut body = column![].spacing(0).width(Fill);
@@ -27,9 +27,8 @@ pub fn navigation<'a>(app: &'a App) -> Element<'a, Message> {
 
     for section in sections(&app.snapshot, &app.collapsed) {
         let collapsed = app.collapsed.contains(&section.account_id);
-        body = body.push(components::account_header(
+        body = body.push(components::section_header(
             &section.label,
-            &section.email,
             collapsed,
             section.unread,
             Message::ToggleAccount(section.account_id.clone()),
@@ -50,15 +49,6 @@ pub fn navigation<'a>(app: &'a App) -> Element<'a, Message> {
         components::app_bar("pige", None, Vec::new()),
         space().height(palette.space.sm),
         body,
-        components::folder_row(
-            FolderView {
-                name: "Add account".to_string(),
-                kind: components::FolderKind::AddAccount,
-                unread: 0,
-            },
-            false,
-            Message::AddAccount,
-        ),
         components::folder_row(
             FolderView {
                 name: "Settings".to_string(),
