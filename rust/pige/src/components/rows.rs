@@ -383,6 +383,53 @@ pub fn section_header<'a>(
     .into()
 }
 
+/// A list of message rows in the user's chosen [`ListStyle`]: plain rows,
+/// rows with hairlines between them, or spaced cards. The conversation list,
+/// drafts and search results all draw through this so they match. With a
+/// `motion`, each row follows the list's elastic overscroll. `footer` (such
+/// as "Load older") goes after the last row.
+pub(crate) fn message_rows<'a>(
+    rows: Vec<(ListRow, Message)>,
+    style: pige_core::settings::ListStyle,
+    motion: Option<&crate::components::elastic_scroll::Motion>,
+    footer: Option<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    use pige_core::settings::ListStyle;
+    let palette = theme::active();
+    let mut list = column![]
+        .spacing(if style == ListStyle::Cards {
+            palette.space.sm
+        } else {
+            0.0
+        })
+        .width(Fill);
+    let last = rows.len().saturating_sub(1);
+    for (index, (row, message)) in rows.into_iter().enumerate() {
+        let row = match style {
+            ListStyle::Cards => list_row_card(row, message),
+            _ => list_row(row, message),
+        };
+        list = list.push(match motion {
+            Some(motion) => crate::components::elastic_scroll::row(row, motion),
+            None => row,
+        });
+        if style == ListStyle::Divider && index < last {
+            list = list.push(crate::components::horizontal_divider());
+        }
+    }
+    if let Some(footer) = footer {
+        list = list.push(footer);
+    }
+    if style == ListStyle::Cards {
+        container(list)
+            .padding([palette.space.md, palette.space.lg])
+            .width(Fill)
+            .into()
+    } else {
+        list.into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,52 +543,5 @@ mod tests {
             (with - without).abs() < 0.5,
             "paperclip shifted the subject: without={without}, with={with}"
         );
-    }
-}
-
-/// A list of message rows in the user's chosen [`ListStyle`]: plain rows,
-/// rows with hairlines between them, or spaced cards. The conversation list,
-/// drafts and search results all draw through this so they match. With a
-/// `motion`, each row follows the list's elastic overscroll. `footer` (such
-/// as "Load older") goes after the last row.
-pub(crate) fn message_rows<'a>(
-    rows: Vec<(ListRow, Message)>,
-    style: pige_core::settings::ListStyle,
-    motion: Option<&crate::components::elastic_scroll::Motion>,
-    footer: Option<Element<'a, Message>>,
-) -> Element<'a, Message> {
-    use pige_core::settings::ListStyle;
-    let palette = theme::active();
-    let mut list = column![]
-        .spacing(if style == ListStyle::Cards {
-            palette.space.sm
-        } else {
-            0.0
-        })
-        .width(Fill);
-    let last = rows.len().saturating_sub(1);
-    for (index, (row, message)) in rows.into_iter().enumerate() {
-        let row = match style {
-            ListStyle::Cards => list_row_card(row, message),
-            _ => list_row(row, message),
-        };
-        list = list.push(match motion {
-            Some(motion) => crate::components::elastic_scroll::row(row, motion),
-            None => row,
-        });
-        if style == ListStyle::Divider && index < last {
-            list = list.push(crate::components::horizontal_divider());
-        }
-    }
-    if let Some(footer) = footer {
-        list = list.push(footer);
-    }
-    if style == ListStyle::Cards {
-        container(list)
-            .padding([palette.space.md, palette.space.lg])
-            .width(Fill)
-            .into()
-    } else {
-        list.into()
     }
 }

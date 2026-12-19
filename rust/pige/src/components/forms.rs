@@ -97,7 +97,9 @@ pub fn inset_line<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, M
         .into()
 }
 
-/// A full-width tinted banner carrying a short notice under an app bar.
+/// A full-width tinted banner carrying a short notice under an app bar
+/// ("Account colour updated.", "sign-in was cancelled"). These are
+/// confirmations, not errors, so the tint is neutral rather than error-red.
 pub fn notice_bar<'a>(message: &str) -> Element<'a, Message> {
     let palette = theme::active();
     container(role_text(

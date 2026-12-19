@@ -41,6 +41,7 @@ pub mod recipient_suggestions;
 pub mod rows;
 pub mod scroll_fade;
 pub mod spinner;
+pub mod touch_scroll;
 pub use spinner::{spinner, toolbar_spinner};
 
 pub use avatar::avatar;
@@ -183,13 +184,14 @@ pub fn confirm<'a>(
 /// list, form and settings page matches. It reports scroll offsets through
 /// [`Message::Scrolled`] so the shell can show the bar only while scrolling.
 pub fn scroller<'a>(content: impl Into<iced::Element<'a, Message>>) -> iced::Element<'a, Message> {
-    iced::widget::scrollable(content)
-        .width(iced::Fill)
-        .height(iced::Fill)
-        .direction(theme::vertical_scrollbar(theme::scrollbars_visible()))
-        .style(theme::active().scrollable())
-        .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y))
-        .into()
+    touch_scroll::wrap(
+        iced::widget::scrollable(content)
+            .width(iced::Fill)
+            .height(iced::Fill)
+            .direction(theme::vertical_scrollbar(theme::scrollbars_visible()))
+            .style(theme::active().scrollable())
+            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)),
+    )
 }
 
 /// A glyph from the icon font, at a size and colour. Every icon in the app is

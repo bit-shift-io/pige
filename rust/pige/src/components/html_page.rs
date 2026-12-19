@@ -444,6 +444,20 @@ where
                     .find(|(finger, _)| finger == id)
                     .map(|(_, point)| *point)
                 else {
+                    // A finger that landed while the reader was flinging: the
+                    // scroller kept that press to stop the fling, so this page
+                    // first hears of the finger now. Take it up as a fresh
+                    // drag, so it can still pan sideways or lock to an axis.
+                    if state.fingers.is_empty() && cursor.position_over(bounds).is_some() {
+                        state.finger(*id, *position);
+                        state.pressed_at = None;
+                        state.fling = None;
+                        state.pan_velocity = 0.0;
+                        state.last_pan = None;
+                        state.drag_origin = Some(*position);
+                        state.drag_axis = None;
+                        log::info!("html page: finger {id:?} joined mid-drag");
+                    }
                     return;
                 };
                 state.finger(*id, *position);

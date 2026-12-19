@@ -1197,9 +1197,6 @@ fn security_row<'a>(
     .into()
 }
 
-/// A neutral status line ("Account colour updated.", "sign-in was
-/// cancelled"); these are confirmations, not errors, so not error-red.
-
 #[cfg(test)]
 mod tests {
     use super::*;
