@@ -4,10 +4,11 @@
 //! the message-list row unchanged. The scope chip cycles between every cached
 //! account, the selected account, and the selected folder when those exist.
 
-use iced::widget::{column, row};
+use iced::widget::row;
 use iced::{Element, Fill};
 use pige_core::api::ModelSnapshot;
 use pige_core::search::SearchScope;
+use pige_core::settings::ListStyle;
 
 use crate::app::{App, account_color, account_for_folder, search_row_view};
 use crate::components;
@@ -90,19 +91,21 @@ pub fn scope_chip<'a>(app: &'a App) -> Element<'a, Message> {
 
 /// The result rows, or `None` when there are none (the caller shows the empty
 /// state outside its scroller, since that state fills the pane).
-pub fn results<'a>(app: &'a App) -> Option<Element<'a, Message>> {
+pub fn results<'a>(app: &'a App, style: ListStyle) -> Option<Element<'a, Message>> {
     if app.search_results.is_empty() {
         return None;
     }
-
-    let mut rows = column![].spacing(0).width(Fill);
-    for hit in &app.search_results {
-        rows = rows.push(components::list_row(
-            search_row_view(hit, account_color(&app.snapshot, &hit.account_id)),
-            Message::OpenConversation(hit.thread_id.clone()),
-        ));
-    }
-    Some(rows.into())
+    let rows = app
+        .search_results
+        .iter()
+        .map(|hit| {
+            (
+                search_row_view(hit, account_color(&app.snapshot, &hit.account_id)),
+                Message::OpenConversation(hit.thread_id.clone()),
+            )
+        })
+        .collect();
+    Some(components::message_rows(rows, style, None, None))
 }
 
 #[cfg(test)]

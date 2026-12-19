@@ -4,12 +4,12 @@
 //! `update`. Modelled on qlaunch's `screens/advanced.rs` (bitshift, MIT), with
 //! only the rows pige has.
 
-use iced::widget::{column, container};
+use iced::widget::column;
 use iced::{Element, Fill};
 use pige_core::api::ConfigOutcome;
 
 use crate::app::App;
-use crate::components::{self, ButtonVariant};
+use crate::components::{self};
 use crate::icons;
 use crate::message::Message;
 use crate::theme;
@@ -109,39 +109,19 @@ pub(crate) fn view(_app: &App) -> Element<'_, Message> {
         ));
     }
 
-    column![
-        components::app_bar("Advanced", leading, vec![]),
-        components::scroller(
-            container(body)
-                .width(Fill)
-                .padding([palette.space.lg, palette.space.lg]),
-        ),
-    ]
-    .spacing(0)
-    .width(Fill)
-    .height(Fill)
-    .into()
+    components::page("Advanced", leading, vec![], body)
 }
 
 /// The restore picker: one button per backup name, newest first.
 pub(crate) fn restore_picker_modal(names: &[String]) -> Element<'_, Message> {
-    let palette = theme::active();
-    let mut list = column![].spacing(palette.space.sm).width(Fill);
-    for name in names {
-        list = list.push(components::button(
-            name,
-            ButtonVariant::Text,
-            Message::RestoreChosen(name.clone()),
-        ));
-    }
-    components::dialog(
+    components::picker_dialog(
         "Restore config",
-        list.into(),
-        vec![components::button(
-            "Cancel",
-            ButtonVariant::Text,
-            Message::RestoreCancelled,
-        )],
+        names
+            .iter()
+            .map(|name| (name.clone(), Message::RestoreChosen(name.clone())))
+            .collect(),
+        "No backups found.",
+        Message::RestoreCancelled,
     )
 }
 

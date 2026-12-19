@@ -46,8 +46,8 @@ pub use spinner::{spinner, toolbar_spinner};
 pub use avatar::avatar;
 pub use buttons::{ButtonVariant, button, button_maybe, floating_action_button, icon_button};
 pub use chips::{attachment_chip, chip, format_size, swatch};
-pub use chrome::{app_bar, app_bar_actions, empty_state, toast};
-pub use dialog::{dialog, dialog_sized};
+pub use chrome::{app_bar, app_bar_actions, empty_state, page, page_body, toast};
+pub use dialog::{dialog, dialog_sized, picker_dialog};
 pub use fields::{compose_line, line_input, password_field, search_field, text_area, text_field};
 pub use forms::{
     action_row, choice_chips, group_label, inset_line, loading, notice_bar, role_text,
@@ -55,6 +55,7 @@ pub use forms::{
 };
 pub use menu::{MenuAnchor, MenuItem, menu, menu_overlay};
 pub use recipient_suggestions::{SuggestionNavigation, recipient_field, suggestion_panel};
+pub(crate) use rows::message_rows;
 pub use rows::{
     FolderKind, FolderView, ListRow, folder_row, list_row, list_row_card, section_header,
 };

@@ -85,6 +85,30 @@ fn bar_surface<'a>(bar: impl Into<Element<'a, Message>>) -> Element<'a, Message>
         .into()
 }
 
+/// A full-window page: an app bar over a scrolling body with the standard
+/// page padding. Settings, Advanced and Accounts share this frame.
+pub fn page<'a>(
+    title: &str,
+    leading: Option<Element<'a, Message>>,
+    actions: Vec<Element<'a, Message>>,
+    body: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    column![app_bar(title, leading, actions), page_body(body),]
+        .width(Fill)
+        .height(Fill)
+        .into()
+}
+
+/// The scrolling, padded body of a [`page`], for pages that put something
+/// (such as a notice) between the app bar and the body.
+pub fn page_body<'a>(body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    crate::components::scroller(
+        container(body)
+            .width(Fill)
+            .padding(theme::active().space.lg),
+    )
+}
+
 /// A centred empty state with a mail glyph, title and supporting body.
 pub fn empty_state<'a>(title: &str, body: &str) -> Element<'a, Message> {
     let palette = theme::active();
@@ -124,10 +148,11 @@ pub fn toast_style() -> container::Style {
         background: Some(palette.surface_container_highest.into()),
         text_color: Some(palette.on_surface),
         border: iced::border::rounded(palette.metrics.toast_radius),
+        // The same elevation as dialogs and menus.
         shadow: iced::Shadow {
-            color: iced::Color::from_rgba(0.0, 0.0, 0.0, 0.30),
-            offset: iced::Vector::new(0.0, 6.0),
-            blur_radius: 12.0,
+            color: palette.shadow,
+            offset: iced::Vector::new(0.0, palette.metrics.dialog_shadow_y),
+            blur_radius: palette.metrics.dialog_shadow_blur,
         },
         ..Default::default()
     }
@@ -142,7 +167,7 @@ pub fn toast<'a>(message: &str) -> Element<'a, Message> {
 
     container(styled_text(message.to_string(), style, palette.on_surface))
         .max_width(palette.metrics.toast_max_width)
-        .padding([14.0, 16.0])
+        .padding([palette.space.md, palette.space.lg])
         .style(|_| toast_style())
         .into()
 }

@@ -564,7 +564,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
             .available_providers
             .iter()
             .any(|provider| provider == pige_core::providers::PROTON_PROVIDER);
-        components::scroller(form_view(form, google_available, proton_available))
+        components::page_body(form_view(form, google_available, proton_available))
     } else if app.snapshot.accounts.is_empty() {
         // The empty state fills the page, so it sits outside the scroller.
         column![
@@ -580,7 +580,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
         .height(Fill)
         .into()
     } else {
-        components::scroller(list_view(app))
+        components::page_body(list_view(app))
     };
 
     page = page.push(body);
@@ -767,10 +767,7 @@ fn list_view<'a>(app: &'a App) -> Element<'a, Message> {
         ));
     }
     list = list.push(add_account_button());
-    container(list)
-        .width(Fill)
-        .padding([palette.space.lg, palette.space.lg])
-        .into()
+    list.into()
 }
 
 /// The page's own "Add account" action, below the accounts (the app bar's +
@@ -1161,15 +1158,11 @@ fn form_view<'a>(
         actions
     };
 
-    container(
-        column![fields, actions]
-            .spacing(palette.space.lg)
-            .width(Fill)
-            .max_width(palette.metrics.dialog_width),
-    )
-    .width(Fill)
-    .padding(palette.space.xl)
-    .into()
+    column![fields, actions]
+        .spacing(palette.space.lg)
+        .width(Fill)
+        .max_width(palette.metrics.dialog_width)
+        .into()
 }
 
 /// Setup copy for the native Proton pane. It deliberately promises only the

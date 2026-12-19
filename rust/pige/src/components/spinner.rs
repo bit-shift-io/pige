@@ -41,7 +41,7 @@ impl canvas::Program<Message> for Spinner {
             &arc,
             Stroke::default()
                 .with_color(palette.on_surface_variant)
-                .with_width(2.0),
+                .with_width(palette.metrics.focus_width),
         );
         vec![frame.into_geometry()]
     }

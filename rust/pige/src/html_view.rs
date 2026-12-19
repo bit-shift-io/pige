@@ -22,6 +22,17 @@ type LinkSpan<'a> = iced::widget::text::Span<'a, String, Font>;
 type LinkHandler<'a> = Rc<dyn Fn(String) -> Message + 'a>;
 
 /// Render a document's blocks top-to-bottom.
+/// The whole simplified document as one column, blocks spaced evenly.
+pub fn document<'a>(
+    doc: &'a MailDocument,
+    on_link: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
+    iced::widget::Column::with_children(render_document(doc, on_link))
+        .spacing(theme::active().space.xs)
+        .width(Fill)
+        .into()
+}
+
 pub fn render_document<'a>(
     doc: &'a MailDocument,
     on_link: impl Fn(String) -> Message + 'a,
@@ -67,7 +78,7 @@ fn render_block<'a>(
             )
             .spacing(palette.space.xs);
             let rule = container(space())
-                .width(palette.metrics.border_width * 3.0)
+                .width(palette.metrics.edge_bar_width)
                 .height(Fill)
                 .style(move |_| container::Style {
                     background: Some(palette.primary.into()),

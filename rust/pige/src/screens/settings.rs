@@ -5,7 +5,7 @@
 //! and rescheduling happen through `Task`/message handling in `update`; nothing
 //! here touches SQLite or the network.
 
-use iced::widget::{column, container, row};
+use iced::widget::{column, row};
 use iced::{Alignment, Element, Fill};
 use pige_core::settings::{ListStyle, ThemeMode};
 
@@ -54,18 +54,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
     .spacing(palette.space.lg)
     .width(Fill);
 
-    column![
-        components::app_bar("Settings", leading, actions),
-        components::scroller(
-            container(body)
-                .width(Fill)
-                .padding([palette.space.lg, palette.space.lg]),
-        ),
-    ]
-    .spacing(0)
-    .width(Fill)
-    .height(Fill)
-    .into()
+    components::page("Settings", leading, actions, body)
 }
 
 fn sync_section<'a>(app: &'a App) -> Element<'a, Message> {

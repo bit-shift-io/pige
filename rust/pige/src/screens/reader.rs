@@ -366,36 +366,23 @@ pub fn move_picker_modal<'a>(app: &'a App) -> Element<'a, Message> {
     else {
         return space().into();
     };
-    let palette = theme::active();
     let current = app.snapshot.selected_folder.as_ref();
-    let mut list = column![].spacing(palette.space.xs).width(Fill);
-    let mut any = false;
-    for folder in &section.folders {
-        if current == Some(&folder.id) {
-            continue;
-        }
-        any = true;
-        list = list.push(components::button(
-            folder.name.clone(),
-            ButtonVariant::Text,
-            Message::MoveConversation(folder.id.clone()),
-        ));
-    }
-    if !any {
-        list = list.push(components::role_text(
-            "No other folders to move to.".to_string(),
-            TextRole::BodyMedium,
-            palette.on_surface_variant,
-        ));
-    }
-    components::dialog(
+    let items = section
+        .folders
+        .iter()
+        .filter(|folder| current != Some(&folder.id))
+        .map(|folder| {
+            (
+                folder.name.clone(),
+                Message::MoveConversation(folder.id.clone()),
+            )
+        })
+        .collect();
+    components::picker_dialog(
         "Move to folder",
-        list.into(),
-        vec![components::button(
-            "Cancel",
-            ButtonVariant::Text,
-            Message::CloseMovePicker,
-        )],
+        items,
+        "No other folders to move to.",
+        Message::CloseMovePicker,
     )
 }
 
@@ -471,54 +458,27 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
                 if let Some(bar) = simplified_bar(app, latest) {
                     content = content.push(bar);
                 }
-                let rendered = html_view::render_document(document, Message::OpenUrl);
-                let mut body = column![].spacing(palette.space.xs).width(Fill);
-                for element in rendered {
-                    body = body.push(element);
-                }
                 content = content.push(
-                    container(body)
+                    container(html_view::document(document, Message::OpenUrl))
                         .width(Fill)
                         .padding([palette.space.xs, palette.space.lg]),
                 );
             }
         },
         ReaderBody::TooLarge => {
-            content = content.push(
-                container(components::role_text(
-                    "This message is too large to display.",
-                    TextRole::BodyMedium,
-                    palette.on_surface_variant,
-                ))
-                .width(Fill)
-                .padding(palette.space.lg),
-            );
+            content = content.push(body_note(TOO_LARGE));
         }
         ReaderBody::Failed => {
             let reason = match &latest.body {
                 Some(MessageBody::Failed(reason)) => reason.as_str(),
                 _ => "the message could not be opened",
             };
-            content = content.push(
-                container(components::role_text(
-                    format!("This message could not be opened: {reason}"),
-                    TextRole::BodyMedium,
-                    palette.on_surface_variant,
-                ))
-                .width(Fill)
-                .padding(palette.space.lg),
-            );
+            content = content.push(body_note(failed_copy(reason)));
         }
         ReaderBody::Missing => {
-            content = content.push(
-                container(components::role_text(
-                    "This message has no readable body, or it could not be loaded.",
-                    TextRole::BodyMedium,
-                    palette.on_surface_variant,
-                ))
-                .width(Fill)
-                .padding(palette.space.lg),
-            );
+            content = content.push(body_note(
+                "This message has no readable body, or it could not be loaded.",
+            ));
         }
     }
 
@@ -731,6 +691,25 @@ fn earlier_messages<'a>(detail: &'a ConversationDetail, app: &'a App) -> Element
 /// One earlier message inside the expanded section: sender, date, and its
 /// cached body. A body that was never downloaded shows the snippet plus a short
 /// "Load message" action rather than a blank or dead control.
+const TOO_LARGE: &str = "This message is too large to display.";
+
+fn failed_copy(reason: &str) -> String {
+    format!("This message could not be opened: {reason}")
+}
+
+/// A padded line standing in for a body that cannot be shown.
+fn body_note<'a>(value: impl Into<String>) -> Element<'a, Message> {
+    let palette = theme::active();
+    container(components::role_text(
+        value,
+        TextRole::BodyMedium,
+        palette.on_surface_variant,
+    ))
+    .width(Fill)
+    .padding(palette.space.lg)
+    .into()
+}
+
 fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
     let palette = theme::active();
     let sender = if message.sender.trim().is_empty() {
@@ -765,26 +744,21 @@ fn earlier_message<'a>(message: &'a MessageSummary) -> Element<'a, Message> {
             ));
         }
         Some(MessageBody::Document(document)) => {
-            let rendered = html_view::render_document(document, Message::OpenUrl);
-            let mut body = column![].spacing(palette.space.xs).width(Fill);
-            for element in rendered {
-                body = body.push(element);
-            }
-            card = card.push(body);
+            card = card.push(html_view::document(document, Message::OpenUrl));
             if !message.attachments.is_empty() {
                 card = card.push(attachment_chips(message));
             }
         }
         Some(MessageBody::TooLarge) => {
             card = card.push(components::role_text(
-                "This message is too large to display.",
+                TOO_LARGE,
                 TextRole::BodySmall,
                 palette.on_surface_variant,
             ));
         }
         Some(MessageBody::Failed(reason)) => {
             card = card.push(components::role_text(
-                format!("This message could not be opened: {reason}"),
+                failed_copy(reason),
                 TextRole::BodySmall,
                 palette.on_surface_variant,
             ));

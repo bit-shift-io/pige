@@ -64,6 +64,41 @@ pub fn dialog_sized<'a>(
         .into()
 }
 
+/// A dialog listing choices, one text button each, with Cancel. Shows
+/// `empty` instead when there is nothing to choose.
+pub fn picker_dialog<'a>(
+    title: &str,
+    items: Vec<(String, Message)>,
+    empty: &str,
+    on_cancel: Message,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let mut list = column![].spacing(palette.space.xs).width(Fill);
+    if items.is_empty() {
+        list = list.push(styled_text(
+            empty.to_string(),
+            palette.role(TextRole::BodyMedium),
+            palette.on_surface_variant,
+        ));
+    }
+    for (label, message) in items {
+        list = list.push(crate::components::button(
+            label,
+            crate::components::ButtonVariant::Text,
+            message,
+        ));
+    }
+    dialog(
+        title,
+        list.into(),
+        vec![crate::components::button(
+            "Cancel",
+            crate::components::ButtonVariant::Text,
+            on_cancel,
+        )],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

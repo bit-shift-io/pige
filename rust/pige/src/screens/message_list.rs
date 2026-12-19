@@ -73,7 +73,7 @@ pub fn list_pane<'a>(
 
     if search::is_active(app) {
         // The empty state fills the pane itself; only real rows scroll.
-        pane = pane.push(match search::results(app) {
+        pane = pane.push(match search::results(app, app.settings.list_style) {
             Some(rows) => components::scroller(rows),
             None => components::empty_state(
                 "No results",
@@ -97,50 +97,36 @@ pub fn list_pane<'a>(
         let (title, body) = folder_empty_copy(app);
         pane = pane.push(components::empty_state(&title, &body));
     } else {
-        let style = app.settings.list_style;
-        let mut rows = column![]
-            .spacing(if style == ListStyle::Cards {
-                palette.space.sm
-            } else {
-                0.0
+        let rows = app
+            .snapshot
+            .conversations
+            .iter()
+            .map(|conversation| {
+                (
+                    row_view(
+                        conversation,
+                        account_color(&app.snapshot, &conversation.account_id),
+                    ),
+                    Message::OpenConversation(conversation.thread_id.clone()),
+                )
             })
-            .width(Fill);
-        let last = app.snapshot.conversations.len().saturating_sub(1);
-        for (index, conversation) in app.snapshot.conversations.iter().enumerate() {
-            let row = row_view(
-                conversation,
-                account_color(&app.snapshot, &conversation.account_id),
-            );
-            let message = Message::OpenConversation(conversation.thread_id.clone());
-            let row = match style {
-                ListStyle::Cards => components::list_row_card(row, message),
-                _ => components::list_row(row, message),
-            };
-            rows = rows.push(elastic_scroll::row(row, &app.list_motion));
-            if style == ListStyle::Divider && index < last {
-                rows = rows.push(components::horizontal_divider());
-            }
-        }
-        if app.snapshot.has_more {
-            rows = rows.push(
-                container(components::button(
-                    "Load older",
-                    ButtonVariant::Text,
-                    Message::LoadOlder,
-                ))
-                .padding(palette.space.md)
-                .center_x(Fill),
-            );
-        }
-
-        let rows: Element<'a, Message> = if style == ListStyle::Cards {
-            container(rows)
-                .padding([palette.space.md, palette.space.lg])
-                .width(Fill)
-                .into()
-        } else {
-            rows.into()
-        };
+            .collect();
+        let footer = app.snapshot.has_more.then(|| {
+            container(components::button(
+                "Load older",
+                ButtonVariant::Text,
+                Message::LoadOlder,
+            ))
+            .padding(palette.space.md)
+            .center_x(Fill)
+            .into()
+        });
+        let rows = components::message_rows(
+            rows,
+            app.settings.list_style,
+            Some(&app.list_motion),
+            footer,
+        );
         let scroller = components::scroller(elastic_scroll::content(rows, &app.list_motion));
         let scroller = components::pull_refresh::wrap(scroller, Message::Refresh);
         pane = pane.push(elastic_scroll::wrap(
@@ -198,19 +184,11 @@ fn draft_rows<'a>(
     drafts: &[&'a pige_core::send::OutboxEntry],
     style: ListStyle,
 ) -> Element<'a, Message> {
-    let palette = theme::active();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64);
-    let mut rows = column![]
-        .spacing(if style == ListStyle::Cards {
-            palette.space.sm
-        } else {
-            0.0
-        })
-        .width(Fill);
-    let last = drafts.len().saturating_sub(1);
-    for (index, draft) in drafts.iter().enumerate() {
+    let mut rows = Vec::with_capacity(drafts.len());
+    for draft in drafts {
         let recipient = draft
             .message
             .to
@@ -241,23 +219,9 @@ fn draft_rows<'a>(
             count: 0,
             account_color: None,
         };
-        let message = Message::OpenDraft(draft.id.clone());
-        rows = rows.push(match style {
-            ListStyle::Cards => components::list_row_card(row, message),
-            _ => components::list_row(row, message),
-        });
-        if style == ListStyle::Divider && index < last {
-            rows = rows.push(components::horizontal_divider());
-        }
+        rows.push((row, Message::OpenDraft(draft.id.clone())));
     }
-    if style == ListStyle::Cards {
-        container(rows)
-            .padding([palette.space.md, palette.space.lg])
-            .width(Fill)
-            .into()
-    } else {
-        rows.into()
-    }
+    components::message_rows(rows, style, None, None)
 }
 
 /// Whether the current view has anything for "Mark all read" to do: an unread
