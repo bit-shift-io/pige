@@ -99,15 +99,6 @@ const MIN_FLING_SPEED: f32 = 100.0;
 const FLING_KEEP_PER_SECOND: f32 = 0.05;
 const FLING_STOP: f32 = 20.0;
 
-/// Which way a one-finger drag was locked once it passed [`TAP_SLOP`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DragAxis {
-    /// Pans the zoomed page; the reader does not scroll meanwhile.
-    Horizontal,
-    /// Left to the reader's scrolling.
-    Vertical,
-}
-
 /// How long a tracked finger may stay silent before it is presumed lifted.
 const STALE_FINGER: std::time::Duration = std::time::Duration::from_millis(1500);
 
@@ -134,7 +125,8 @@ struct State {
     finger_seen: Vec<(touch::Finger, std::time::Instant)>,
     /// Where the current one-finger drag started, and the axis it locked to.
     drag_origin: Option<Point>,
-    drag_axis: Option<DragAxis>,
+    /// Whether the finger has moved past [`TAP_SLOP`]: a drag, not a tap.
+    dragging: bool,
     /// Smoothed sideways finger speed (points per second) and when it last
     /// moved, for the fling after lifting.
     pan_velocity: f32,
@@ -434,7 +426,7 @@ where
                     state.pan_velocity = 0.0;
                     state.last_pan = None;
                     state.drag_origin = Some(*position);
-                    state.drag_axis = None;
+                    state.dragging = false;
                 }
             }
             Event::Touch(touch::Event::FingerMoved { id, position }) => {
@@ -455,7 +447,7 @@ where
                         state.pan_velocity = 0.0;
                         state.last_pan = None;
                         state.drag_origin = Some(*position);
-                        state.drag_axis = None;
+                        state.dragging = false;
                         log::info!("html page: finger {id:?} joined mid-drag");
                     }
                     return;
@@ -468,22 +460,17 @@ where
                     shell.request_redraw();
                     shell.capture_event();
                 } else if self.max_pan(state, bounds) > 0.0 {
-                    // One finger on a zoomed page: lock the drag to the axis it
-                    // first moves along, so a sideways pan does not also
-                    // scroll the reader, and a scroll does not wobble sideways.
-                    if state.drag_axis.is_none()
+                    // One finger on a zoomed page moves it both ways at once:
+                    // this page pans sideways while the reader's scroller,
+                    // which also sees the move, scrolls vertically. The event
+                    // is left uncaptured for that.
+                    if !state.dragging
                         && let Some(origin) = state.drag_origin
                     {
                         let moved = *position - origin;
-                        if moved.x.hypot(moved.y) > TAP_SLOP {
-                            state.drag_axis = Some(if moved.x.abs() > moved.y.abs() {
-                                DragAxis::Horizontal
-                            } else {
-                                DragAxis::Vertical
-                            });
-                        }
+                        state.dragging = moved.x.hypot(moved.y) > TAP_SLOP;
                     }
-                    if state.drag_axis == Some(DragAxis::Horizontal) {
+                    if state.dragging {
                         let dx = position.x - previous.x;
                         state.pan_x = (state.pan_x - dx).clamp(0.0, self.max_pan(state, bounds));
                         let now = std::time::Instant::now();
@@ -493,7 +480,6 @@ where
                         }
                         state.last_pan = Some(now);
                         shell.request_redraw();
-                        shell.capture_event();
                     }
                 }
             }
@@ -514,7 +500,7 @@ where
                     log::info!("html page: pinch ended at zoom {:.2}", state.user_zoom());
                 }
                 let start = state.pressed_at.take();
-                let panned = state.drag_axis.take() == Some(DragAxis::Horizontal);
+                let panned = std::mem::take(&mut state.dragging);
                 state.drag_origin = None;
                 if panned
                     && state.fingers.is_empty()
@@ -527,7 +513,8 @@ where
                     shell.request_redraw();
                 }
                 if panned {
-                    shell.capture_event();
+                    // Not a tap. Left uncaptured so the reader starts its
+                    // vertical fling too: a diagonal swipe flings diagonally.
                     return;
                 }
                 if was_pinch {
