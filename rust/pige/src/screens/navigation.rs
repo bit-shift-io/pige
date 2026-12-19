@@ -46,8 +46,7 @@ pub fn navigation<'a>(app: &'a App) -> Element<'a, Message> {
     let body = components::scroller(body);
 
     let nav = column![
-        components::app_bar("pige", None, Vec::new()),
-        space().height(palette.space.sm),
+        space().height(palette.space.md),
         body,
         components::folder_row(
             FolderView {
