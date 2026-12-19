@@ -92,6 +92,25 @@ pub fn html_page<'a>(
 /// Largest pinch zoom, in logical points per CSS pixel.
 const MAX_ZOOM: f32 = 3.0;
 
+/// Sideways fling, matching the reader's vertical one: below this speed
+/// (points per second) a lift just stops; the speed keeps this share of
+/// itself each second, and the fling ends under `FLING_STOP`.
+const MIN_FLING_SPEED: f32 = 100.0;
+const FLING_KEEP_PER_SECOND: f32 = 0.05;
+const FLING_STOP: f32 = 20.0;
+
+/// Which way a one-finger drag was locked once it passed [`TAP_SLOP`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DragAxis {
+    /// Pans the zoomed page; the reader does not scroll meanwhile.
+    Horizontal,
+    /// Left to the reader's scrolling.
+    Vertical,
+}
+
+/// How long a tracked finger may stay silent before it is presumed lifted.
+const STALE_FINGER: std::time::Duration = std::time::Duration::from_millis(1500);
+
 /// The zoom a double tap toggles to, on top of fit-to-width.
 const DOUBLE_TAP_ZOOM: f32 = 2.0;
 
@@ -110,6 +129,18 @@ struct State {
     /// Distances and sideways moves are the same in window and page terms
     /// (the reader only scrolls vertically).
     fingers: Vec<(touch::Finger, Point)>,
+    /// When each tracked finger last reported, to drop one whose lift never
+    /// arrived.
+    finger_seen: Vec<(touch::Finger, std::time::Instant)>,
+    /// Where the current one-finger drag started, and the axis it locked to.
+    drag_origin: Option<Point>,
+    drag_axis: Option<DragAxis>,
+    /// Smoothed sideways finger speed (points per second) and when it last
+    /// moved, for the fling after lifting.
+    pan_velocity: f32,
+    last_pan: Option<std::time::Instant>,
+    /// A sideways fling in progress, with the last frame it advanced.
+    fling: Option<Option<std::time::Instant>>,
     /// The last single tap, for double-tap zoom.
     last_tap: Option<(std::time::Instant, Point)>,
     pinch: Option<Pinch>,
@@ -141,6 +172,41 @@ impl State {
             Some(entry) => entry.1 = position,
             None => self.fingers.push((id, position)),
         }
+        let now = std::time::Instant::now();
+        match self
+            .finger_seen
+            .iter_mut()
+            .find(|(finger, _)| *finger == id)
+        {
+            Some(entry) => entry.1 = now,
+            None => self.finger_seen.push((id, now)),
+        }
+    }
+
+    fn forget_finger(&mut self, id: touch::Finger) {
+        self.fingers.retain(|(finger, _)| *finger != id);
+        self.finger_seen.retain(|(finger, _)| *finger != id);
+    }
+
+    /// Drop fingers that have not reported for a while. A finger on the
+    /// glass keeps sending small moves; one that went silent was lifted
+    /// without its lift reaching this page, and would otherwise turn the
+    /// next one-finger drag into a pinch around a phantom point.
+    fn forget_stale_fingers(&mut self) -> usize {
+        let now = std::time::Instant::now();
+        let stale: Vec<touch::Finger> = self
+            .finger_seen
+            .iter()
+            .filter(|(_, seen)| now.duration_since(*seen) > STALE_FINGER)
+            .map(|(finger, _)| *finger)
+            .collect();
+        for finger in &stale {
+            self.forget_finger(*finger);
+        }
+        if !stale.is_empty() {
+            self.pinch = None;
+        }
+        stale.len()
     }
 
     fn spread(&self) -> Option<(f32, Point)> {
@@ -282,6 +348,24 @@ where
         let state = tree.state.downcast_mut::<State>();
         let bounds = layout.bounds();
         match event {
+            Event::Window(iced::window::Event::RedrawRequested(now)) => {
+                let Some(last_frame) = state.fling else {
+                    return;
+                };
+                let seconds = last_frame.map_or(0.0, |last| now.duration_since(last).as_secs_f32());
+                let max = self.max_pan(state, bounds);
+                let before = state.pan_x;
+                state.pan_x = (state.pan_x - state.pan_velocity * seconds).clamp(0.0, max);
+                state.pan_velocity *= FLING_KEEP_PER_SECOND.powf(seconds);
+                let at_edge = seconds > 0.0 && state.pan_x == before;
+                if at_edge || state.pan_velocity.abs() < FLING_STOP {
+                    state.fling = None;
+                    state.pan_velocity = 0.0;
+                } else {
+                    state.fling = Some(Some(*now));
+                    shell.request_redraw();
+                }
+            }
             Event::Keyboard(iced::keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
             }
@@ -320,10 +404,20 @@ where
             Event::Touch(touch::Event::FingerPressed { id, position }) => {
                 // A first finger must land on the page; a second one joins it
                 // wherever it lands.
+                let stale = state.forget_stale_fingers();
                 if state.fingers.is_empty() && cursor.position_over(bounds).is_none() {
                     return;
                 }
                 state.finger(*id, *position);
+                log::info!(
+                    "html page: finger {id:?} down, {} on page{}",
+                    state.fingers.len(),
+                    if stale > 0 {
+                        format!(" ({stale} stale dropped)")
+                    } else {
+                        String::new()
+                    }
+                );
                 if state.fingers.len() >= 2 {
                     // A second finger starts a pinch, never a tap.
                     state.pressed_at = None;
@@ -335,6 +429,12 @@ where
                     shell.capture_event();
                 } else {
                     state.pressed_at = Some(*position);
+                    // A finger on a moving page stops it, as on phones.
+                    state.fling = None;
+                    state.pan_velocity = 0.0;
+                    state.last_pan = None;
+                    state.drag_origin = Some(*position);
+                    state.drag_axis = None;
                 }
             }
             Event::Touch(touch::Event::FingerMoved { id, position }) => {
@@ -354,11 +454,33 @@ where
                     shell.request_redraw();
                     shell.capture_event();
                 } else if self.max_pan(state, bounds) > 0.0 {
-                    // One finger on a zoomed page pans sideways; the reader's
-                    // scrollable still takes the vertical part.
-                    let dx = position.x - previous.x;
-                    state.pan_x = (state.pan_x - dx).clamp(0.0, self.max_pan(state, bounds));
-                    shell.request_redraw();
+                    // One finger on a zoomed page: lock the drag to the axis it
+                    // first moves along, so a sideways pan does not also
+                    // scroll the reader, and a scroll does not wobble sideways.
+                    if state.drag_axis.is_none()
+                        && let Some(origin) = state.drag_origin
+                    {
+                        let moved = *position - origin;
+                        if moved.x.hypot(moved.y) > TAP_SLOP {
+                            state.drag_axis = Some(if moved.x.abs() > moved.y.abs() {
+                                DragAxis::Horizontal
+                            } else {
+                                DragAxis::Vertical
+                            });
+                        }
+                    }
+                    if state.drag_axis == Some(DragAxis::Horizontal) {
+                        let dx = position.x - previous.x;
+                        state.pan_x = (state.pan_x - dx).clamp(0.0, self.max_pan(state, bounds));
+                        let now = std::time::Instant::now();
+                        if let Some(last) = state.last_pan {
+                            let seconds = now.duration_since(last).as_secs_f32().max(0.001);
+                            state.pan_velocity = state.pan_velocity * 0.2 + dx * (0.8 / seconds);
+                        }
+                        state.last_pan = Some(now);
+                        shell.request_redraw();
+                        shell.capture_event();
+                    }
                 }
             }
             Event::Touch(touch::Event::FingerLifted { id, position }) => {
@@ -366,11 +488,34 @@ where
                     return;
                 }
                 let was_pinch = state.pinch.is_some();
-                state.fingers.retain(|(finger, _)| finger != id);
+                state.forget_finger(*id);
+                log::info!(
+                    "html page: finger {id:?} up, {} left, pan {:.0}/{:.0} zoom {:.2}",
+                    state.fingers.len(),
+                    state.pan_x,
+                    self.max_pan(state, bounds),
+                    self.zoom(state, bounds.width),
+                );
                 if state.fingers.len() < 2 && state.pinch.take().is_some() {
                     log::info!("html page: pinch ended at zoom {:.2}", state.user_zoom());
                 }
                 let start = state.pressed_at.take();
+                let panned = state.drag_axis.take() == Some(DragAxis::Horizontal);
+                state.drag_origin = None;
+                if panned
+                    && state.fingers.is_empty()
+                    && state
+                        .last_pan
+                        .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(50))
+                    && state.pan_velocity.abs() >= MIN_FLING_SPEED
+                {
+                    state.fling = Some(None);
+                    shell.request_redraw();
+                }
+                if panned {
+                    shell.capture_event();
+                    return;
+                }
                 if was_pinch {
                     shell.capture_event();
                     return;
@@ -408,7 +553,8 @@ where
                 }
             }
             Event::Touch(touch::Event::FingerLost { id, .. }) => {
-                state.fingers.retain(|(finger, _)| finger != id);
+                log::info!("html page: finger {id:?} lost");
+                state.forget_finger(*id);
                 state.pinch = None;
                 state.pressed_at = None;
             }
