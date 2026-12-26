@@ -28,6 +28,7 @@ pub mod avatar;
 pub mod buttons;
 pub mod chips;
 pub mod chrome;
+pub mod collapsing_bar;
 pub mod dialog;
 pub mod edge_strip;
 pub mod elastic_scroll;
@@ -184,13 +185,22 @@ pub fn confirm<'a>(
 /// list, form and settings page matches. It reports scroll offsets through
 /// [`Message::Scrolled`] so the shell can show the bar only while scrolling.
 pub fn scroller<'a>(content: impl Into<iced::Element<'a, Message>>) -> iced::Element<'a, Message> {
+    scroller_reporting(content, Message::Scrolled)
+}
+
+/// [`scroller`] that reports its offset through `on_scroll` instead, for a
+/// list whose neighbours (the collapsing app bar) follow it.
+pub fn scroller_reporting<'a>(
+    content: impl Into<iced::Element<'a, Message>>,
+    on_scroll: fn(f32) -> Message,
+) -> iced::Element<'a, Message> {
     touch_scroll::wrap(
         iced::widget::scrollable(content)
             .width(iced::Fill)
             .height(iced::Fill)
             .direction(theme::vertical_scrollbar(theme::scrollbars_visible()))
             .style(theme::active().scrollable())
-            .on_scroll(|viewport| Message::Scrolled(viewport.absolute_offset().y)),
+            .on_scroll(move |viewport| on_scroll(viewport.absolute_offset().y)),
     )
 }
 

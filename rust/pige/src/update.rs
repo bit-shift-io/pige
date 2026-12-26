@@ -87,6 +87,15 @@ impl App {
                     self.scroll_last = Some(std::time::Instant::now());
                 }
             }
+            Message::ListScrolled(offset) => {
+                let _ = self.update(Message::Scrolled(offset));
+                if self.settings.collapse_app_bar {
+                    let height = crate::theme::active().metrics.app_bar_height;
+                    self.list_bar
+                        .scrolled(offset, height, std::time::Instant::now());
+                }
+            }
+            Message::BarTick => self.list_bar.tick(std::time::Instant::now()),
             Message::ScrollTick => {
                 if self
                     .scroll_last
@@ -1366,6 +1375,11 @@ impl App {
                 }
             }
             Message::SettingsListStyleChanged(style) => self.settings.list_style = style,
+            Message::SettingsCollapseBarToggled(on) => {
+                self.settings.collapse_app_bar = on;
+                // Turning it off must not strand a half-hidden bar.
+                self.list_bar.reset();
+            }
             Message::SettingsHtmlEngineChanged(engine) => self.settings.html_engine = engine,
             Message::WindowScale(scale) => {
                 if scale.is_finite() && scale > 0.0 {
@@ -1763,6 +1777,12 @@ impl App {
             if cfg!(not(target_os = "android")) && self.settings.background_sync {
                 let minutes = u64::from(self.settings.sync_minutes.max(1));
                 iced::time::every(Duration::from_secs(minutes * 60)).map(|_| Message::AutoSync)
+            } else {
+                Subscription::none()
+            },
+            // One frame per ~16 ms while the app bar slides back in.
+            if self.list_bar.animating() {
+                iced::time::every(Duration::from_millis(16)).map(|_| Message::BarTick)
             } else {
                 Subscription::none()
             },
@@ -2864,6 +2884,50 @@ mod tests {
         app.scroll_last = Some(idle());
         let _ = app.update(Message::ScrollTick);
         assert!(!app.scrollbars_visible(), "the idle tick hides the bar");
+    }
+
+    #[test]
+    fn scrolling_the_inbox_list_moves_the_app_bar_and_shows_the_scrollbar() {
+        let now = std::time::Instant::now();
+        let mut app = App::for_test();
+        app.settings.collapse_app_bar = true;
+
+        let _ = app.update(Message::ListScrolled(40.0));
+        assert_eq!(app.list_bar.hidden(now), 40.0, "the bar follows the list");
+        assert!(app.scrollbars_visible(), "list scrolling still counts");
+
+        let _ = app.update(Message::ListScrolled(20.0));
+        assert!(app.list_bar.animating(), "scrolling back up reveals it");
+    }
+
+    #[test]
+    fn with_the_setting_off_the_app_bar_stays_put_but_the_scrollbar_still_shows() {
+        let now = std::time::Instant::now();
+        let mut app = App::for_test();
+        app.settings.collapse_app_bar = false;
+        let _ = app.update(Message::ListScrolled(80.0));
+        assert_eq!(app.list_bar.hidden(now), 0.0);
+        assert!(app.scrollbars_visible());
+    }
+
+    #[test]
+    fn turning_the_setting_off_brings_a_hidden_bar_back() {
+        let now = std::time::Instant::now();
+        let mut app = App::for_test();
+        app.settings.collapse_app_bar = true;
+        let _ = app.update(Message::ListScrolled(80.0));
+        let _ = app.update(Message::SettingsCollapseBarToggled(false));
+        assert!(!app.settings.collapse_app_bar);
+        assert_eq!(app.list_bar.hidden(now), 0.0);
+    }
+
+    #[test]
+    fn other_scrollers_leave_the_inbox_app_bar_alone() {
+        let now = std::time::Instant::now();
+        let mut app = App::for_test();
+        app.settings.collapse_app_bar = true;
+        let _ = app.update(Message::Scrolled(300.0));
+        assert_eq!(app.list_bar.hidden(now), 0.0);
     }
 
     #[test]

@@ -76,6 +76,9 @@ pub struct Settings {
     pub theme: ThemeMode,
     /// How message rows in a folder are presented.
     pub list_style: ListStyle,
+    /// Whether the inbox app bar scrolls away with the list and slides back
+    /// on scrolling up. On by default on Android, off elsewhere.
+    pub collapse_app_bar: bool,
     /// How HTML mail is drawn. A build without the chosen engine falls back
     /// to the simplified reader.
     pub html_engine: HtmlEngine,
@@ -90,6 +93,7 @@ impl Default for Settings {
             prefetch_bodies: true,
             theme: ThemeMode::System,
             list_style: ListStyle::Plain,
+            collapse_app_bar: cfg!(target_os = "android"),
             html_engine: HtmlEngine::Simplified,
         }
     }
@@ -154,6 +158,15 @@ mod tests {
         assert!(settings.background_sync);
         assert_eq!(settings.theme, ThemeMode::System);
         assert_eq!(settings.list_style, ListStyle::Plain);
+    }
+
+    #[test]
+    fn an_old_document_gets_the_platform_default_for_the_collapsing_bar() {
+        let old = r#"{"sync_minutes":15,"list_style":"cards"}"#;
+        let parsed: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.collapse_app_bar, cfg!(target_os = "android"));
+        let on: Settings = serde_json::from_str(r#"{"collapse_app_bar":true}"#).unwrap();
+        assert!(on.collapse_app_bar);
     }
 
     #[test]

@@ -68,6 +68,10 @@ pub enum Message {
     Scrolled(f32),
     /// The scrollbar idle timer fired; hide the bars once the pause is long.
     ScrollTick,
+    /// The inbox list reported its new vertical offset; the app bar follows.
+    ListScrolled(f32),
+    /// A frame of the app bar sliding back in.
+    BarTick,
     ToggleDrawer,
     CloseDrawer,
     /// The pinned unified-inbox shortcut.
@@ -290,6 +294,7 @@ pub enum Message {
     SettingsThemeChanged(ThemeMode),
     /// The message list presentation changed.
     SettingsListStyleChanged(ListStyle),
+    SettingsCollapseBarToggled(bool),
     SettingsHtmlEngineChanged(HtmlEngine),
     /// The window system's device pixels per logical point.
     WindowScale(f32),

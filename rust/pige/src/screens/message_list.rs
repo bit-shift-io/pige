@@ -1,6 +1,6 @@
 //! The conversation list, with pull-to-refresh and paging.
 
-use iced::widget::{column, container};
+use iced::widget::{column, container, space, stack};
 use iced::{Element, Fill, Length};
 use pige_core::mail::FolderKind;
 use pige_core::settings::ListStyle;
@@ -56,8 +56,19 @@ pub fn list_pane<'a>(
         Message::Compose,
     ));
 
+    let bar = components::app_bar(folder_title(app), leading, actions);
+    // The bar scrolls away with the plain inbox list. Search, drafts and the
+    // empty state keep it pinned, as the controls under it expect.
+    let collapsing = app.settings.collapse_app_bar
+        && !app.search_open
+        && !search::is_active(app)
+        && !drafts_selected(app)
+        && !app.snapshot.conversations.is_empty();
     let mut pane = column![].spacing(0).width(Fill).height(Fill);
-    pane = pane.push(components::app_bar(folder_title(app), leading, actions));
+    let mut bar = Some(bar);
+    if !collapsing {
+        pane = pane.push(bar.take().expect("bar is built above"));
+    }
     if app.search_open {
         pane = pane.push(
             container(search::controls(app))
@@ -127,7 +138,17 @@ pub fn list_pane<'a>(
             Some(&app.list_motion),
             footer,
         );
-        let scroller = components::scroller(elastic_scroll::content(rows, &app.list_motion));
+        // A floating bar covers the top of the list, so the list starts below
+        // it. A pinned bar already takes its own row.
+        let rows: Element<'a, Message> = if collapsing {
+            column![space().height(palette.metrics.app_bar_height), rows].into()
+        } else {
+            rows
+        };
+        let scroller = components::scroller_reporting(
+            elastic_scroll::content(rows, &app.list_motion),
+            Message::ListScrolled,
+        );
         let scroller = components::pull_refresh::wrap(scroller, Message::Refresh);
         pane = pane.push(elastic_scroll::wrap(
             scroller,
@@ -142,6 +163,21 @@ pub fn list_pane<'a>(
         Length::Fixed(layout::LIST_WIDTH)
     } else {
         Length::Fill
+    };
+    let pane: Element<'a, Message> = match bar {
+        Some(bar) => {
+            // Draw the bar `hidden` pixels above its place: shrink its box
+            // from the top and pin the bar to the bottom of it.
+            let hidden = app.list_bar.hidden(std::time::Instant::now());
+            let shown = (palette.metrics.app_bar_height - hidden).max(0.0);
+            let floating = container(bar)
+                .width(Fill)
+                .height(shown)
+                .align_bottom(Fill)
+                .clip(true);
+            stack![pane, floating].into()
+        }
+        None => pane.into(),
     };
     container(pane)
         .width(width)

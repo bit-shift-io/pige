@@ -42,6 +42,7 @@ pub fn screen<'a>(app: &'a App) -> Element<'a, Message> {
         notifications_section(app),
         theme_section(app),
         list_style_section(app),
+        collapse_bar_section(app),
         html_engine_section(app),
         recipient_suggestions_section(app),
         components::action_card(
@@ -176,6 +177,19 @@ fn list_style_section<'a>(app: &'a App) -> Element<'a, Message> {
                 .collect(),
             ),
             "Choose how messages are separated in every folder: plain rows, a hairline divider, or raised cards like these settings.",
+        ),
+    )
+}
+
+fn collapse_bar_section<'a>(app: &'a App) -> Element<'a, Message> {
+    components::section_card(
+        "Hide top bar while scrolling",
+        components::setting(
+            components::toggle_chips(
+                app.settings.collapse_app_bar,
+                Message::SettingsCollapseBarToggled,
+            ),
+            "The inbox top bar scrolls away with the list and slides back as soon as you scroll up. Gives mail more room on a phone.",
         ),
     )
 }
