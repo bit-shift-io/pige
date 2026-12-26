@@ -1,6 +1,6 @@
 //! The conversation list, with pull-to-refresh and paging.
 
-use iced::widget::{column, container, space, stack};
+use iced::widget::{column, container, stack};
 use iced::{Element, Fill, Length};
 use pige_core::mail::FolderKind;
 use pige_core::settings::ListStyle;
@@ -8,6 +8,7 @@ use pige_core::settings::ListStyle;
 use crate::app::{
     App, account_color, account_for_folder, avatar_color, format_list_date, initials, row_view,
 };
+use crate::components::collapsing_bar;
 use crate::components::elastic_scroll::{self, Policy};
 use crate::components::{self, ButtonVariant, ListRow, PaneTone};
 use crate::icons;
@@ -141,7 +142,7 @@ pub fn list_pane<'a>(
         // A floating bar covers the top of the list, so the list starts below
         // it. A pinned bar already takes its own row.
         let rows: Element<'a, Message> = if collapsing {
-            column![space().height(palette.metrics.app_bar_height), rows].into()
+            column![collapsing_bar::inset(palette.metrics.app_bar_height), rows].into()
         } else {
             rows
         };
@@ -169,12 +170,7 @@ pub fn list_pane<'a>(
             // Draw the bar `hidden` pixels above its place: shrink its box
             // from the top and pin the bar to the bottom of it.
             let hidden = app.list_bar.hidden(std::time::Instant::now());
-            let shown = (palette.metrics.app_bar_height - hidden).max(0.0);
-            let floating = container(bar)
-                .width(Fill)
-                .height(shown)
-                .align_bottom(Fill)
-                .clip(true);
+            let floating = collapsing_bar::floating(bar, palette.metrics.app_bar_height, hidden);
             stack![pane, floating].into()
         }
         None => pane.into(),

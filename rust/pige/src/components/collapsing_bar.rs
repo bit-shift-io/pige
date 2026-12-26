@@ -9,6 +9,11 @@
 
 use std::time::{Duration, Instant};
 
+use iced::widget::{container, space};
+use iced::{Element, Fill};
+
+use crate::Message;
+
 /// How long the slide-in takes.
 const REVEAL: Duration = Duration::from_millis(180);
 /// Upward travel needed before the bar returns, so finger jitter while
@@ -90,6 +95,23 @@ impl CollapsingBar {
         self.reverse = 0.0;
         self.reveal = None;
     }
+}
+
+/// Draw `bar` (of resting `height`) with `hidden` pixels above the top edge:
+/// the box shrinks from the top and the bar stays pinned to its bottom. Put
+/// this in a `stack!` over the list, whose content starts with [`inset`].
+pub fn floating<'a>(bar: Element<'a, Message>, height: f32, hidden: f32) -> Element<'a, Message> {
+    container(bar)
+        .width(Fill)
+        .height((height - hidden).max(0.0))
+        .align_bottom(Fill)
+        .clip(true)
+        .into()
+}
+
+/// The gap at the top of the list's content that the floating bar covers.
+pub fn inset<'a>(height: f32) -> Element<'a, Message> {
+    space().height(height).into()
 }
 
 fn ease_out(t: f32) -> f32 {

@@ -150,6 +150,8 @@ pub struct App {
     pub(crate) scroll_offset: f32,
     /// The inbox app bar that scrolls away with the list.
     pub(crate) list_bar: crate::components::collapsing_bar::CollapsingBar,
+    /// The same for the open conversation's header bar.
+    pub(crate) reader_bar: crate::components::collapsing_bar::CollapsingBar,
     /// The single shared brief-message channel (a small dark card at the
     /// bottom). Errors and results both flow through it.
     pub(crate) toast: Toast,
@@ -279,6 +281,7 @@ impl App {
                 scroll_last: None,
                 scroll_offset: 0.0,
                 list_bar: Default::default(),
+                reader_bar: Default::default(),
                 toast: Toast::default(),
                 reader_expanded: false,
                 spin_phase: 0,
@@ -330,6 +333,7 @@ impl App {
             scroll_last: None,
             scroll_offset: 0.0,
             list_bar: Default::default(),
+            reader_bar: Default::default(),
             toast: Toast::default(),
             reader_expanded: false,
             spin_phase: 0,

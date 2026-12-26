@@ -89,13 +89,17 @@ impl App {
             }
             Message::ListScrolled(offset) => {
                 let _ = self.update(Message::Scrolled(offset));
-                if self.settings.collapse_app_bar {
-                    let height = crate::theme::active().metrics.app_bar_height;
-                    self.list_bar
-                        .scrolled(offset, height, std::time::Instant::now());
-                }
+                follow_scroll(&mut self.list_bar, self.settings.collapse_app_bar, offset);
             }
-            Message::BarTick => self.list_bar.tick(std::time::Instant::now()),
+            Message::ReaderScrolled(offset) => {
+                let _ = self.update(Message::Scrolled(offset));
+                follow_scroll(&mut self.reader_bar, self.settings.collapse_app_bar, offset);
+            }
+            Message::BarTick => {
+                let now = std::time::Instant::now();
+                self.list_bar.tick(now);
+                self.reader_bar.tick(now);
+            }
             Message::ScrollTick => {
                 if self
                     .scroll_last
@@ -183,6 +187,7 @@ impl App {
             }
             Message::OpenConversation(thread_id) => {
                 self.drawer_open = false;
+                self.reader_bar.reset();
                 let open_thread = thread_id.clone();
                 let open = Task::perform(
                     async move { api::open_conversation(&open_thread).await },
@@ -1379,6 +1384,7 @@ impl App {
                 self.settings.collapse_app_bar = on;
                 // Turning it off must not strand a half-hidden bar.
                 self.list_bar.reset();
+                self.reader_bar.reset();
             }
             Message::SettingsHtmlEngineChanged(engine) => self.settings.html_engine = engine,
             Message::WindowScale(scale) => {
@@ -1781,7 +1787,7 @@ impl App {
                 Subscription::none()
             },
             // One frame per ~16 ms while the app bar slides back in.
-            if self.list_bar.animating() {
+            if self.list_bar.animating() || self.reader_bar.animating() {
                 iced::time::every(Duration::from_millis(16)).map(|_| Message::BarTick)
             } else {
                 Subscription::none()
@@ -2299,6 +2305,18 @@ enum ReplyKind {
     Reply,
     ReplyAll,
     Forward,
+}
+
+/// Feed a list's scroll offset to its collapsing app bar, when the setting is on.
+fn follow_scroll(
+    bar: &mut crate::components::collapsing_bar::CollapsingBar,
+    enabled: bool,
+    offset: f32,
+) {
+    if enabled {
+        let height = crate::theme::active().metrics.app_bar_height;
+        bar.scrolled(offset, height, std::time::Instant::now());
+    }
 }
 
 #[cfg(test)]
@@ -2919,6 +2937,30 @@ mod tests {
         let _ = app.update(Message::SettingsCollapseBarToggled(false));
         assert!(!app.settings.collapse_app_bar);
         assert_eq!(app.list_bar.hidden(now), 0.0);
+    }
+
+    #[test]
+    fn scrolling_an_open_message_moves_only_its_own_header_bar() {
+        let now = std::time::Instant::now();
+        let mut app = App::for_test();
+        app.settings.collapse_app_bar = true;
+
+        let _ = app.update(Message::ReaderScrolled(30.0));
+        assert_eq!(app.reader_bar.hidden(now), 30.0);
+        assert_eq!(app.list_bar.hidden(now), 0.0, "the inbox bar is separate");
+
+        let _ = app.update(Message::ReaderScrolled(10.0));
+        assert!(app.reader_bar.animating(), "scrolling up brings it back");
+    }
+
+    #[test]
+    fn opening_another_message_shows_its_header_bar() {
+        let now = std::time::Instant::now();
+        let mut app = App::for_test();
+        app.settings.collapse_app_bar = true;
+        let _ = app.update(Message::ReaderScrolled(200.0));
+        let _ = app.update(Message::OpenConversation(ThreadId("t".into())));
+        assert_eq!(app.reader_bar.hidden(now), 0.0);
     }
 
     #[test]

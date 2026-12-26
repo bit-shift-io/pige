@@ -189,7 +189,7 @@ fn collapse_bar_section<'a>(app: &'a App) -> Element<'a, Message> {
                 app.settings.collapse_app_bar,
                 Message::SettingsCollapseBarToggled,
             ),
-            "The inbox top bar scrolls away with the list and slides back as soon as you scroll up. Gives mail more room on a phone.",
+            "The inbox top bar and the message header bar scroll away with the content and slide back as soon as you scroll up. Gives mail more room on a phone.",
         ),
     )
 }

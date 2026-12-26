@@ -70,6 +70,8 @@ pub enum Message {
     ScrollTick,
     /// The inbox list reported its new vertical offset; the app bar follows.
     ListScrolled(f32),
+    /// The open conversation reported its new vertical offset.
+    ReaderScrolled(f32),
     /// A frame of the app bar sliding back in.
     BarTick,
     ToggleDrawer,

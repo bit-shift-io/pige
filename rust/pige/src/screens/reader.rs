@@ -2,7 +2,7 @@
 //! "Earlier messages" section. Remote images stay as blocked placeholders; v1
 //! never fetches remote bytes, so there is no "Load images" action.
 
-use iced::widget::{column, container, row, space};
+use iced::widget::{column, container, row, space, stack};
 use iced::{Alignment, Element, Fill};
 use pige_core::account::AccountId;
 use pige_core::api::{self, ConversationDetail, MessageBody, MessageSummary};
@@ -67,7 +67,7 @@ use pige_core::mail::FolderKind;
 use pige_core::providers::{ProviderCapabilities, SignatureStatus};
 
 use crate::app::App;
-use crate::components::{self, ButtonVariant, PaneTone};
+use crate::components::{self, ButtonVariant, PaneTone, collapsing_bar};
 use crate::html_view;
 use crate::icons;
 use crate::message::Message;
@@ -127,8 +127,23 @@ pub fn reader_pane<'a>(app: &'a App, width: f32) -> Element<'a, Message> {
     ));
     let bar = components::app_bar_actions(leading, visible, overflow);
 
-    let body = conversation_body(detail, app);
-    container(column![bar, body])
+    let palette = theme::active();
+    let collapsing = app.settings.collapse_app_bar;
+    let inset = if collapsing {
+        palette.metrics.app_bar_height
+    } else {
+        0.0
+    };
+    let body = conversation_body(detail, app, inset);
+    let pane: Element<'a, Message> = if collapsing {
+        // The bar floats over the message and scrolls away with it.
+        let hidden = app.reader_bar.hidden(std::time::Instant::now());
+        let floating = collapsing_bar::floating(bar, palette.metrics.app_bar_height, hidden);
+        stack![body, floating].into()
+    } else {
+        column![bar, body].into()
+    };
+    container(pane)
         .width(Fill)
         .height(Fill)
         .style(components::pane_style(PaneTone::Surface))
@@ -399,15 +414,24 @@ pub fn delete_confirm_modal<'a>() -> Element<'a, Message> {
 }
 
 /// The scrollable reader content for one conversation.
-fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Element<'a, Message> {
+/// `inset` is the height of a floating app bar the content starts below.
+fn conversation_body<'a>(
+    detail: &'a ConversationDetail,
+    app: &'a App,
+    inset: f32,
+) -> Element<'a, Message> {
     let palette = theme::active();
     let mut content = column![].spacing(0).width(Fill);
+    if inset > 0.0 {
+        content = content.push(collapsing_bar::inset(inset));
+    }
+    let scroller = |content| components::scroller_reporting(content, Message::ReaderScrolled);
 
     // Subject and sender summary.
     content = content.push(header(detail));
 
     let Some(latest) = detail.messages.first() else {
-        return components::scroller(content);
+        return scroller(content);
     };
 
     if let Some(badge) = signature_badge(latest.signature) {
@@ -493,7 +517,7 @@ fn conversation_body<'a>(detail: &'a ConversationDetail, app: &'a App) -> Elemen
         content = content.push(earlier_messages(detail, app));
     }
 
-    components::scroller(content)
+    scroller(content)
 }
 
 /// The strip above a rendered page: remote-image opt-in and the switch to
