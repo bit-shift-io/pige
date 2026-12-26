@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod components;
+mod dialogs;
 pub mod fonts;
 pub mod html_render;
 pub mod html_view;
@@ -14,9 +15,12 @@ mod jni;
 pub mod layout;
 mod logging;
 pub mod message;
+pub mod overlay;
 mod platform;
 pub mod screens;
 pub(crate) mod storage;
+#[cfg(test)]
+mod test_support;
 pub mod theme;
 pub mod update;
 pub mod view;
@@ -95,15 +99,9 @@ mod tests {
     #[test]
     #[ignore = "requires a headless wgpu adapter; run explicitly with --ignored"]
     fn shell_lays_out_at_every_breakpoint() {
-        use iced::advanced::renderer::Headless;
         use iced::advanced::{layout, widget::Tree};
 
-        let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            16.0.into(),
-            None,
-        ))
-        .expect("headless wgpu adapter");
+        let renderer = crate::test_support::headless_renderer();
 
         for width in [600.0, 900.0, 1300.0] {
             let (mut app, _) = App::new();
@@ -143,15 +141,9 @@ mod tests {
     fn shell_view_build_and_layout_time() {
         use std::time::Instant;
 
-        use iced::advanced::renderer::Headless;
         use iced::advanced::{layout, widget::Tree};
 
-        let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            16.0.into(),
-            None,
-        ))
-        .expect("headless wgpu adapter");
+        let renderer = crate::test_support::headless_renderer();
 
         const RUNS: usize = 50;
         for (label, width) in [

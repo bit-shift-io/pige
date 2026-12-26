@@ -104,6 +104,10 @@ pub fn results<'a>(app: &'a App, style: ListStyle) -> Option<Element<'a, Message
                 Message::OpenConversation(hit.thread_id.clone()),
             )
         })
+        .collect::<Vec<_>>();
+    let rows = rows
+        .iter()
+        .map(|(row, message)| (row, message.clone()))
         .collect();
     Some(components::message_rows(rows, style, None, None))
 }

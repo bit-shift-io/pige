@@ -88,17 +88,19 @@ pub async fn preview_delivery(
 /// failure leaves the row queued and reports `queued: true`; a hard send
 /// failure (for example a rejected recipient) keeps the compose form open by
 /// returning the outbox error.
-pub async fn send_mail(message: OutgoingMessage) -> Result<SendOutcome, String> {
+pub async fn send_mail(
+    message: OutgoingMessage,
+    attachments: Vec<crate::providers::SubmissionAttachment>,
+) -> Result<SendOutcome, String> {
     let (config, sessions, scheduler, account, id, sender) = {
         let mut guard = lock_state();
         let state = guard
             .as_mut()
             .ok_or_else(|| "pige api is not initialized".to_string())?;
         let account = find_account(&state.store, &message.account_id)?;
-        // The compose UI has no attachment picker yet, so it passes no parts.
-        // The submission layer still persists the empty vector and the stable
-        // operation id before any network work.
-        let id = send::queue_submission(&state.store, message, Vec::new())
+        // The submission layer persists the parts and the stable operation id
+        // before any network work, and refuses oversized files up front.
+        let id = send::queue_submission(&state.store, message, attachments)
             .map_err(|error| format!("queue message: {error}"))?;
         (
             state.config.clone(),
@@ -152,7 +154,11 @@ pub async fn send_mail(message: OutgoingMessage) -> Result<SendOutcome, String> 
 /// identity, leaves the Drafts list, and goes through the durable submission
 /// state machine; after delivery the finalize pass removes the server draft
 /// copy. An offline send leaves the row queued like any other send.
-pub async fn send_draft(id: &OutboxId, message: OutgoingMessage) -> Result<SendOutcome, String> {
+pub async fn send_draft(
+    id: &OutboxId,
+    message: OutgoingMessage,
+    attachments: Vec<crate::providers::SubmissionAttachment>,
+) -> Result<SendOutcome, String> {
     let (config, sessions, scheduler, account, sender) = {
         let guard = lock_state();
         let state = guard
@@ -174,7 +180,7 @@ pub async fn send_draft(id: &OutboxId, message: OutgoingMessage) -> Result<SendO
         // the submission state machine. The stored draft bytes are dropped so
         // the send builds fresh envelope bytes: the Bcc header stays out of
         // the delivered message.
-        send::update_draft(&state.store, id, &message)
+        send::update_draft_with_parts(&state.store, id, &message, &attachments)
             .map_err(|error| format!("update draft: {error}"))?;
         state
             .store
@@ -304,7 +310,10 @@ pub(super) async fn flush_outbox_now(
 /// Save a new draft. The row is durable before anything touches the network;
 /// while online the provider copy is pushed in the background, and offline the
 /// row waits for the next sync.
-pub fn save_draft(message: OutgoingMessage) -> Result<OutboxId, String> {
+pub fn save_draft(
+    message: OutgoingMessage,
+    attachments: Vec<crate::providers::SubmissionAttachment>,
+) -> Result<OutboxId, String> {
     let sender;
     let id;
     let kick;
@@ -314,7 +323,7 @@ pub fn save_draft(message: OutgoingMessage) -> Result<OutboxId, String> {
             .as_ref()
             .ok_or_else(|| "pige api is not initialized".to_string())?;
         let account = find_account(&state.store, &message.account_id)?;
-        id = send::save_draft(&state.store, message)
+        id = send::save_draft_with_parts(&state.store, message, &attachments)
             .map_err(|error| format!("save draft: {error}"))?;
         kick = (
             state.config.clone(),
@@ -332,7 +341,11 @@ pub fn save_draft(message: OutgoingMessage) -> Result<OutboxId, String> {
 
 /// Replace an existing draft's fields while keeping its id (and its provider
 /// Message-ID). While online the replacement is pushed in the background.
-pub fn update_draft(id: &OutboxId, message: OutgoingMessage) -> Result<(), String> {
+pub fn update_draft(
+    id: &OutboxId,
+    message: OutgoingMessage,
+    attachments: Vec<crate::providers::SubmissionAttachment>,
+) -> Result<(), String> {
     let sender;
     let kick;
     {
@@ -341,7 +354,7 @@ pub fn update_draft(id: &OutboxId, message: OutgoingMessage) -> Result<(), Strin
             .as_ref()
             .ok_or_else(|| "pige api is not initialized".to_string())?;
         let account = find_account(&state.store, &message.account_id)?;
-        send::update_draft(&state.store, id, &message)
+        send::update_draft_with_parts(&state.store, id, &message, &attachments)
             .map_err(|error| format!("update draft: {error}"))?;
         kick = (
             state.config.clone(),
@@ -560,4 +573,132 @@ pub fn draft(id: &OutboxId) -> Result<Option<OutboxEntry>, String> {
         .store
         .outbox_entry(id)
         .map_err(|error| format!("read draft: {error}"))
+}
+
+/// The attachments a saved draft carries, in the order they were attached.
+/// The composer loads these when it reopens a draft so the files stay
+/// visible, removable, and part of the next save or send.
+pub fn draft_attachments(
+    id: &OutboxId,
+) -> Result<Vec<crate::providers::SubmissionAttachment>, String> {
+    let guard = lock_state();
+    let state = guard
+        .as_ref()
+        .ok_or_else(|| "pige api is not initialized".to_string())?;
+    state
+        .store
+        .outbox_parts(id)
+        .map_err(|error| format!("read draft attachments: {error}"))
+}
+
+/// Read a file the user picked as an outgoing attachment.
+///
+/// The size is checked from metadata before the file is read, so a huge file
+/// is refused without filling memory. The name is reduced to one safe path
+/// component and the content type is guessed from its extension.
+pub async fn attachment_from_file(
+    path: &std::path::Path,
+) -> Result<crate::providers::SubmissionAttachment, String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let shown = if name.is_empty() {
+        "that file".to_string()
+    } else {
+        name.clone()
+    };
+    let metadata = tokio::fs::metadata(path)
+        .await
+        .map_err(|error| format!("Could not read {shown}: {error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{shown} is not a regular file."));
+    }
+    crate::mail::check_attachment_size(metadata.len())
+        .map_err(|_| format!("{shown} is larger than the 25 MB attachment limit."))?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("Could not read {shown}: {error}"))?;
+    Ok(outgoing_attachment(&name, bytes))
+}
+
+/// Build an outgoing attachment from bytes already in memory, such as an image
+/// pasted from the clipboard or a file picked through a platform bridge.
+pub fn outgoing_attachment(name: &str, bytes: Vec<u8>) -> crate::providers::SubmissionAttachment {
+    let filename = crate::mail::safe_attachment_filename(name, "attachment");
+    crate::providers::SubmissionAttachment {
+        id: uuid::Uuid::new_v4().to_string(),
+        content_type: guess_content_type(&filename).to_string(),
+        filename,
+        bytes,
+        content_id: None,
+        disposition: crate::mail::AttachmentDisposition::Attachment,
+    }
+}
+
+/// Fetch the attachments of a received message so a forward can carry them.
+/// Parts are read through the same cache as Open and Save, so a part already
+/// downloaded is not fetched again. Inline body media never appears in `parts`.
+pub async fn forward_attachments(
+    message: &MessageId,
+    parts: &[crate::mail::AttachmentPart],
+) -> Result<Vec<crate::providers::SubmissionAttachment>, String> {
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        let path = attachment_ops::attachment_cache_path(message, &part.part_id).await?;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|error| format!("Could not read {}: {error}", part.filename))?;
+        out.push(crate::providers::SubmissionAttachment {
+            id: uuid::Uuid::new_v4().to_string(),
+            filename: part.filename.clone(),
+            content_type: part.content_type.clone(),
+            bytes,
+            content_id: None,
+            disposition: crate::mail::AttachmentDisposition::Attachment,
+        });
+    }
+    send::validate_attachments(&out).map_err(|error| error.to_string())?;
+    Ok(out)
+}
+
+/// A content type from the file extension; unknown extensions are plain
+/// binary data, which every mail client offers to save.
+fn guess_content_type(filename: &str) -> &'static str {
+    let extension = filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "pdf" => "application/pdf",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "csv" => "text/csv",
+        "html" | "htm" => "text/html",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "7z" => "application/x-7z-compressed",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "ics" => "text/calendar",
+        _ => "application/octet-stream",
+    }
 }

@@ -203,15 +203,10 @@ mod tests {
     #[test]
     #[ignore = "requires a headless wgpu adapter; run explicitly with --ignored"]
     fn menu_rows_are_one_touch_target_tall() {
-        use iced::advanced::{layout, renderer::Headless, widget::Tree};
-        use iced::{Font, Size};
+        use iced::Size;
+        use iced::advanced::{layout, widget::Tree};
 
-        let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-            Font::DEFAULT,
-            16.0.into(),
-            None,
-        ))
-        .expect("headless wgpu adapter");
+        let renderer = crate::test_support::headless_renderer();
         let mut element = action_row(crate::icons::MORE_VERT, "Move to", Message::Noop);
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(

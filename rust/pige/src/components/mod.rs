@@ -47,7 +47,7 @@ pub use spinner::{spinner, toolbar_spinner};
 
 pub use avatar::avatar;
 pub use buttons::{ButtonVariant, button, button_maybe, floating_action_button, icon_button};
-pub use chips::{attachment_chip, chip, format_size, swatch};
+pub use chips::{attachment_chip, chip, compose_attachment_chip, format_size, swatch};
 pub use chrome::{app_bar, app_bar_actions, empty_state, page, page_body, toast};
 pub use dialog::{dialog, dialog_sized, picker_dialog};
 pub use fields::{compose_line, line_input, password_field, search_field, text_area, text_field};

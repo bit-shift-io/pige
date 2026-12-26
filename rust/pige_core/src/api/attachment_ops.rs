@@ -160,6 +160,12 @@ pub(super) async fn attachment_cache_path(
     Ok(path)
 }
 
+/// Fetch one attachment into the cache and return its file, without opening
+/// it. The in-app image preview reads the file from here.
+pub async fn attachment_file(message: &MessageId, part: &str) -> Result<PathBuf, String> {
+    attachment_cache_path(message, part).await
+}
+
 /// Open one attachment through the platform viewer.
 pub async fn open_attachment(message: &MessageId, part: &str) -> Result<PathBuf, String> {
     let path = attachment_cache_path(message, part).await?;

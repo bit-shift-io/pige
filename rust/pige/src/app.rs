@@ -111,6 +111,14 @@ pub enum ComposeOrigin {
     List,
 }
 
+/// Row view data for the open folder's conversations, tagged with the snapshot
+/// revision it was built from.
+#[derive(Debug, Default)]
+pub(crate) struct ListRowCache {
+    revision: u64,
+    rows: Vec<ListRow>,
+}
+
 /// Everything the shell remembers between messages.
 pub struct App {
     /// The latest authoritative cache view.
@@ -142,12 +150,11 @@ pub struct App {
     pub(crate) insets: iced_android::Insets,
     pub(crate) dark: bool,
     pub(crate) list_motion: Motion,
-    /// When a scrollable last reported a real vertical offset change. `None`
-    /// means idle, so scrollbars stay hidden; see [`App::scrollbars_visible`].
-    pub(crate) scroll_last: Option<std::time::Instant>,
-    /// The last vertical offset seen, so layout-only notifications do not count
-    /// as scrolling.
-    pub(crate) scroll_offset: f32,
+    /// The conversation list's row view data, derived once per snapshot (and
+    /// per minute for relative dates) instead of once per frame.
+    pub(crate) list_rows: ListRowCache,
+    /// Scrollbar-visibility tracking for the scrollables.
+    pub(crate) scroll: ScrollState,
     /// The inbox app bar that scrolls away with the list.
     pub(crate) list_bar: crate::components::collapsing_bar::CollapsingBar,
     /// The same for the open conversation's header bar.
@@ -157,21 +164,8 @@ pub struct App {
     pub(crate) toast: Toast,
     /// Whether the reader's earlier-message section is expanded.
     pub(crate) reader_expanded: bool,
-    pub(crate) spin_phase: u32,
-    /// Whether the reader's "Move to folder" picker is open.
-    pub(crate) move_picker_open: bool,
-    /// Whether the reader app-bar overflow menu is open.
-    pub(crate) reader_menu_open: bool,
-    /// Whether the reader's permanent-delete confirmation is open.
-    pub(crate) delete_confirm_open: bool,
-    /// Candidate backup names shown in the Advanced restore picker.
-    pub(crate) restore_picker: Option<Vec<String>>,
-    /// The backup name awaiting a restore confirmation.
-    pub(crate) restore_confirm: Option<String>,
-    /// Whether the Advanced factory-reset confirmation is open.
-    pub(crate) confirm_reset: bool,
-    /// A pending clear/rebuild of one account's learned recipients.
-    pub(crate) learning_confirm: Option<LearningConfirm>,
+    /// The one modal surface over the shell (menu, picker or confirmation).
+    pub(crate) overlay: Option<crate::overlay::Overlay>,
     /// Whether the full-window account screen is showing.
     pub accounts_open: bool,
     /// The account list/form/confirmation state.
@@ -189,21 +183,49 @@ pub struct App {
     /// Where the open composer was launched from. `None` exactly when
     /// [`App::compose`] is `None`.
     pub(crate) compose_origin: Option<ComposeOrigin>,
-    /// The docked composer's share of the reader-pane height. In-memory
-    /// only; resets to [`DEFAULT_COMPOSE_SPLIT`] on relaunch. On panes
-    /// shorter than the composer's minimum the drag clamp stores a share
-    /// above 1 — [`crate::screens::compose::docked_screen`] re-clamps the
-    /// rendered height.
-    pub(crate) compose_split: f32,
+    /// Layout and drag state of the composer docked under the reader.
+    pub(crate) dock: ComposeDock,
+}
+
+/// Scrollbar visibility: scrollbars show only briefly after a real scroll.
+#[derive(Debug, Default)]
+pub(crate) struct ScrollState {
+    /// When a scrollable last reported a real vertical offset change. `None`
+    /// means idle, so scrollbars stay hidden; see [`App::scrollbars_visible`].
+    pub(crate) last: Option<std::time::Instant>,
+    /// The last vertical offset seen, so layout-only notifications do not
+    /// count as scrolling.
+    pub(crate) offset: f32,
+}
+
+/// The docked composer's layout and divider-drag state.
+#[derive(Debug)]
+pub(crate) struct ComposeDock {
+    /// The composer's share of the reader-pane height. In-memory only;
+    /// resets to [`DEFAULT_COMPOSE_SPLIT`] on relaunch. On panes shorter than
+    /// the composer's minimum the drag clamp stores a share above 1 —
+    /// [`crate::screens::compose::docked_screen`] re-clamps the rendered
+    /// height.
+    pub(crate) split: f32,
     /// Whether the docked composer is collapsed to its slim bar.
-    pub(crate) compose_collapsed: bool,
+    pub(crate) collapsed: bool,
     /// The last cursor y of an active divider drag, in reader-column
     /// coordinates. `Some` once the drag has produced its first move (a
-    /// grabbed-but-unmoved drag holds `None`); read only while
-    /// [`Self::compose_dragging`].
-    pub(crate) compose_drag_y: Option<f32>,
+    /// grabbed-but-unmoved drag holds `None`); read only while `dragging`.
+    pub(crate) drag_y: Option<f32>,
     /// Whether a divider drag is active (grabbed, not yet released).
-    pub(crate) compose_dragging: bool,
+    pub(crate) dragging: bool,
+}
+
+impl Default for ComposeDock {
+    fn default() -> Self {
+        Self {
+            split: DEFAULT_COMPOSE_SPLIT,
+            collapsed: false,
+            drag_y: None,
+            dragging: false,
+        }
+    }
 }
 
 /// The composer's share of the pane when it first docks.
@@ -278,20 +300,13 @@ impl App {
                 insets: iced_android::Insets::default(),
                 dark,
                 list_motion: Motion::new(),
-                scroll_last: None,
-                scroll_offset: 0.0,
+                list_rows: ListRowCache::default(),
+                scroll: ScrollState::default(),
                 list_bar: Default::default(),
                 reader_bar: Default::default(),
                 toast: Toast::default(),
                 reader_expanded: false,
-                spin_phase: 0,
-                move_picker_open: false,
-                reader_menu_open: false,
-                delete_confirm_open: false,
-                restore_picker: None,
-                restore_confirm: None,
-                confirm_reset: false,
-                learning_confirm: None,
+                overlay: None,
                 accounts_open: false,
                 accounts: AccountsState::default(),
                 settings_open: false,
@@ -300,10 +315,7 @@ impl App {
                 settings_sync,
                 compose: None,
                 compose_origin: None,
-                compose_split: DEFAULT_COMPOSE_SPLIT,
-                compose_collapsed: false,
-                compose_drag_y: None,
-                compose_dragging: false,
+                dock: ComposeDock::default(),
             },
             startup,
         )
@@ -330,20 +342,13 @@ impl App {
             insets: iced_android::Insets::default(),
             dark: true,
             list_motion: Motion::new(),
-            scroll_last: None,
-            scroll_offset: 0.0,
+            list_rows: ListRowCache::default(),
+            scroll: ScrollState::default(),
             list_bar: Default::default(),
             reader_bar: Default::default(),
             toast: Toast::default(),
             reader_expanded: false,
-            spin_phase: 0,
-            move_picker_open: false,
-            reader_menu_open: false,
-            delete_confirm_open: false,
-            restore_picker: None,
-            restore_confirm: None,
-            confirm_reset: false,
-            learning_confirm: None,
+            overlay: None,
             accounts_open: false,
             accounts: AccountsState::default(),
             settings_open: false,
@@ -352,24 +357,68 @@ impl App {
             settings_sync: Settings::default().sync_minutes.to_string(),
             compose: None,
             compose_origin: None,
-            compose_split: DEFAULT_COMPOSE_SPLIT,
-            compose_collapsed: false,
-            compose_drag_y: None,
-            compose_dragging: false,
+            dock: ComposeDock::default(),
         }
     }
 
     /// Install a fresh snapshot and derive the navigation selection in one
     /// place for both event-driven and tick refreshes.
-    pub(crate) fn apply_snapshot(&mut self, snapshot: ModelSnapshot) {
+    pub(crate) fn apply_snapshot(&mut self, mut snapshot: ModelSnapshot) {
         if snapshot.revision < self.snapshot.revision {
             return;
         }
+        // A periodic or duplicate refresh often changes nothing but the
+        // revision; skipping it avoids dropping and re-deriving the view data.
+        let revision = snapshot.revision;
+        snapshot.revision = self.snapshot.revision;
+        if snapshot == self.snapshot {
+            if self.list_rows.revision == self.snapshot.revision {
+                self.list_rows.revision = revision;
+            }
+            self.snapshot.revision = revision;
+            return;
+        }
+        snapshot.revision = revision;
         self.selected_account = selection_account(&snapshot);
         if snapshot_matches_search(&snapshot, &self.search, &self.search_scope) {
             self.search_results = snapshot.search_results.clone();
         }
         self.snapshot = snapshot;
+        self.refresh_list_rows();
+    }
+
+    /// Rebuild the cached list rows from the current snapshot.
+    pub(crate) fn refresh_list_rows(&mut self) {
+        self.list_rows = ListRowCache {
+            revision: self.snapshot.revision,
+            rows: self.build_list_rows(),
+        };
+    }
+
+    fn build_list_rows(&self) -> Vec<ListRow> {
+        self.snapshot
+            .conversations
+            .iter()
+            .map(|conversation| {
+                row_view(
+                    conversation,
+                    account_color(&self.snapshot, &conversation.account_id),
+                )
+            })
+            .collect()
+    }
+
+    /// The list's rows: the cache when it matches the snapshot, otherwise built
+    /// on the spot (only when state was changed without going through
+    /// [`App::apply_snapshot`]).
+    pub(crate) fn conversation_rows(&self) -> std::borrow::Cow<'_, [ListRow]> {
+        if self.list_rows.revision == self.snapshot.revision
+            && self.list_rows.rows.len() == self.snapshot.conversations.len()
+        {
+            std::borrow::Cow::Borrowed(&self.list_rows.rows)
+        } else {
+            std::borrow::Cow::Owned(self.build_list_rows())
+        }
     }
 
     /// Whether any sync is running. Drives the app bar's progress spinner; a
@@ -382,7 +431,8 @@ impl App {
     /// Whether scrollbars should be shown: only within [`SCROLLBAR_IDLE`] of the
     /// last real scroll. `components::scroller` reads this once per view.
     pub(crate) fn scrollbars_visible(&self) -> bool {
-        self.scroll_last
+        self.scroll
+            .last
             .is_some_and(|last| last.elapsed() < SCROLLBAR_IDLE)
     }
 
@@ -657,55 +707,32 @@ pub fn account_color(snapshot: &ModelSnapshot, account: &AccountId) -> Option<Co
         .and_then(|candidate| theme::parse_hex_color(&candidate.color))
 }
 
-/// Turn one cached conversation into the plain row the list component draws.
-pub fn row_view(conversation: &CoreConversationSummary, account_color: Option<Color>) -> ListRow {
-    let sender = if conversation.sender.trim().is_empty() {
+/// The shared shape of every list row: blank sender and subject get their
+/// placeholders, and the derived initials, colour and date are filled in.
+fn list_row_from_parts(
+    sender: &str,
+    subject: &str,
+    snippet: &str,
+    date: i64,
+    account_color: Option<Color>,
+) -> ListRow {
+    let sender = if sender.trim().is_empty() {
         "Unknown sender".to_string()
     } else {
-        conversation.sender.clone()
+        sender.to_string()
     };
-    let subject = if conversation.subject.trim().is_empty() {
+    let subject = if subject.trim().is_empty() {
         "(no subject)".to_string()
     } else {
-        conversation.subject.clone()
+        subject.to_string()
     };
-
     ListRow {
         initials: initials(&sender),
         avatar_color: avatar_color(&sender),
         sender,
-        date: format_list_date(now_unix(), conversation.date),
+        date: format_list_date(now_unix(), date),
         subject,
-        snippet: conversation.snippet.clone(),
-        unread: conversation.unread,
-        has_attachment: conversation.has_attachments,
-        count: conversation.message_count,
-        account_color,
-    }
-}
-
-/// Turn one search hit into the same row shape as a conversation. Search hits
-/// carry only match metadata, so snippet aggregation and unread count are
-/// intentionally blank.
-pub fn search_row_view(hit: &SearchHit, account_color: Option<Color>) -> ListRow {
-    let sender = if hit.sender.trim().is_empty() {
-        "Unknown sender".to_string()
-    } else {
-        hit.sender.clone()
-    };
-    let subject = if hit.subject.trim().is_empty() {
-        "(no subject)".to_string()
-    } else {
-        hit.subject.clone()
-    };
-
-    ListRow {
-        initials: initials(&sender),
-        avatar_color: avatar_color(&sender),
-        sender,
-        date: format_list_date(now_unix(), hit.date),
-        subject,
-        snippet: String::new(),
+        snippet: snippet.to_string(),
         unread: false,
         has_attachment: false,
         count: 0,
@@ -713,266 +740,37 @@ pub fn search_row_view(hit: &SearchHit, account_color: Option<Color>) -> ListRow
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use pige_core::api::{AccountSection, FolderSummary, ModelSnapshot, SyncStatus};
-    use pige_core::mail::{FolderId, ThreadId};
-    use pige_core::search::{SearchHit, SearchScope};
-
-    #[test]
-    fn syncing_tracks_the_sync_status() {
-        let mut app = App::for_test();
-        assert!(!app.syncing());
-        app.snapshot.status = SyncStatus::Syncing;
-        assert!(app.syncing());
-        app.snapshot.status = SyncStatus::Idle;
-        assert!(!app.syncing());
-    }
-
-    #[test]
-    fn initials_use_first_and_last_words() {
-        assert_eq!(initials("Ada Lovelace"), "AL");
-        assert_eq!(initials("ada@example.com"), "A");
-        assert_eq!(initials("  grace   brewster  hopper  "), "GH");
-        assert_eq!(initials(""), "?");
-    }
-
-    #[test]
-    fn avatar_color_is_stable_for_an_address() {
-        assert_eq!(
-            avatar_color("ada@example.com"),
-            avatar_color("ada@example.com")
-        );
-        assert_ne!(
-            avatar_color("ada@example.com"),
-            avatar_color("grace@example.com")
-        );
-    }
-
-    #[test]
-    fn list_dates_show_time_today_and_year_for_old_mail() {
-        // 2026-03-08 12:00 UTC, a Sunday.
-        let now = 1_772_971_200;
-        // 2026-03-08 09:00 UTC.
-        let today_9am = 1_772_960_400;
-        // 2026-03-02 09:00 UTC, the Monday six days earlier.
-        let six_days_ago = 1_772_442_000;
-        // 2025-03-04 09:00 UTC.
-        let last_year = 1_741_078_800;
-
-        let utc = |_| 0;
-        assert_eq!(format_list_date_in(now, today_9am, utc), "09:00");
-        assert_eq!(format_list_date_in(now, six_days_ago, utc), "Mon");
-        assert_eq!(format_list_date_in(now, last_year, utc), "2025-03-04");
-    }
-
-    #[test]
-    fn list_dates_use_the_local_offset() {
-        // 2026-03-08 12:00 UTC is 22:30 in Adelaide (UTC+10:30 in March).
-        let now = 1_772_971_200;
-        let adelaide = |_| 37_800;
-        assert_eq!(format_list_date_in(now, now, adelaide), "22:30");
-        // 2026-03-08 15:00 UTC is already the 9th in Adelaide: "today"
-        // follows the local calendar, not UTC's.
-        let later = now + 3 * 3_600;
-        assert_eq!(format_list_date_in(later, later, adelaide), "01:30");
-        assert_eq!(format_list_date_in(later, now, adelaide), "Sun");
-    }
-
-    fn folder(id: &str, name: &str, kind: CoreFolderKind, unread: u32) -> FolderSummary {
-        FolderSummary {
-            id: FolderId(id.into()),
-            name: name.into(),
-            kind,
-            unread,
-            recent: true,
-        }
-    }
-
-    fn two_accounts() -> ModelSnapshot {
-        ModelSnapshot {
-            sections: vec![
-                AccountSection {
-                    account_id: AccountId("personal".into()),
-                    label: "Personal".into(),
-                    email: "ada@example.com".into(),
-                    unread: 5,
-                    capabilities: Default::default(),
-                    folders: vec![
-                        folder("p-inbox", "Inbox", CoreFolderKind::Inbox, 3),
-                        folder("p-sent", "Sent", CoreFolderKind::Sent, 0),
-                    ],
-                },
-                AccountSection {
-                    account_id: AccountId("work".into()),
-                    label: "Work".into(),
-                    email: "grace@example.com".into(),
-                    unread: 2,
-                    capabilities: Default::default(),
-                    folders: vec![folder("w-inbox", "Inbox", CoreFolderKind::Inbox, 2)],
-                },
-            ],
-            ..ModelSnapshot::default()
-        }
-    }
-
-    #[test]
-    fn collapsed_accounts_hide_their_folders() {
-        let snapshot = two_accounts();
-        let collapsed = HashSet::from([AccountId("personal".into())]);
-
-        let views = sections(&snapshot, &collapsed);
-
-        assert_eq!(views[0].label, "Personal");
-        assert_eq!(views[0].unread, 5);
-        assert!(views[0].folders.is_empty());
-        assert_eq!(views[1].folders.len(), 1);
-    }
-
-    #[test]
-    fn two_accounts_render_in_user_order_with_labels_and_rollups() {
-        let collapsed = HashSet::new();
-
-        let views = sections(&two_accounts(), &collapsed);
-
-        assert_eq!(views.len(), 2);
-        assert_eq!(views[0].label, "Personal");
-        assert_eq!(views[0].unread, 5);
-        assert_eq!(views[0].folders.len(), 2);
-        assert_eq!(views[0].folders[0].id, FolderId("p-inbox".into()));
-        assert_eq!(views[0].folders[0].view.name, "Inbox");
-        assert_eq!(views[0].folders[0].view.unread, 3);
-        assert_eq!(views[1].label, "Work");
-        assert_eq!(views[1].unread, 2);
-        assert_eq!(views[1].folders.len(), 1);
-    }
-
-    #[test]
-    fn folders_not_recently_opened_go_under_more_unless_selected() {
-        let mut snapshot = two_accounts();
-        snapshot.sections[0].folders[1].recent = false;
-        snapshot.selected_folder = None;
-
-        let views = sections(&snapshot, &HashSet::new());
-        assert_eq!(views[0].folders.len(), 1);
-        assert_eq!(views[0].more.len(), 1);
-
-        // The open folder stays listed even when it is not recent.
-        snapshot.selected_folder = Some(snapshot.sections[0].folders[1].id.clone());
-        let views = sections(&snapshot, &HashSet::new());
-        assert_eq!(views[0].folders.len(), 2);
-        assert!(views[0].more.is_empty());
-    }
-
-    #[test]
-    fn unified_selection_clears_the_account_selection() {
-        let mut snapshot = two_accounts();
-        snapshot.unified_selected = true;
-        snapshot.selected_folder = None;
-
-        assert!(snapshot.unified_selected);
-        assert_eq!(selection_account(&snapshot), None);
-
-        snapshot.unified_selected = false;
-        snapshot.selected_folder = Some(FolderId("w-inbox".into()));
-        assert_eq!(selection_account(&snapshot), Some(AccountId("work".into())));
-    }
-
-    #[test]
-    fn conversation_summaries_become_list_rows() {
-        let conversation = CoreConversationSummary {
-            thread_id: ThreadId("thread".into()),
-            account_id: AccountId("personal".into()),
-            subject: "Notes on the analytical engine".into(),
-            sender: "Ada Lovelace".into(),
-            snippet: "The engine might compose elaborate music.".into(),
-            date: 1_772_960_400,
-            unread: true,
-            message_count: 3,
-            has_attachments: true,
-        };
-
-        let account = Color::from_rgb8(0x00, 0x89, 0x7b);
-        let row = row_view(&conversation, Some(account));
-
-        assert_eq!(row.initials, "AL");
-        assert_eq!(row.sender, "Ada Lovelace");
-        assert_eq!(row.subject, "Notes on the analytical engine");
-        assert_eq!(row.snippet, "The engine might compose elaborate music.");
-        assert!(row.unread);
-        assert!(row.has_attachment);
-        assert_eq!(row.count, 3);
-        assert_eq!(row.account_color, Some(account));
-        assert!(!row.date.is_empty());
-    }
-
-    #[test]
-    fn system_scale_adjusts_the_layout_size_inversely() {
-        let mut app = App::for_test();
-        app.size = Size::new(900.0, 700.0);
-
-        app.apply_system_scale(1.5);
-        assert_eq!(app.scale, 1.5);
-        assert!((app.size.width - 600.0).abs() < 0.01, "{:?}", app.size);
-        assert!((app.size.height - 700.0 / 1.5).abs() < 0.01);
-
-        app.apply_system_scale(1.0);
-        assert_eq!(app.scale, 1.0);
-        assert!((app.size.width - 900.0).abs() < 0.01);
-    }
-
-    #[test]
-    fn showing_a_toast_replaces_the_previous_one() {
-        let mut toast = Toast::default();
-        let first = toast.show("one".to_string());
-        assert_eq!(toast.current.as_ref().unwrap().1, "one");
-        let second = toast.show("two".to_string());
-        assert_ne!(first, second);
-        assert_eq!(toast.current.as_ref().unwrap().1, "two");
-    }
-
-    #[test]
-    fn expiry_only_clears_its_own_generation() {
-        let mut toast = Toast::default();
-        let first = toast.show("first".to_string());
-        let second = toast.show("second".to_string());
-
-        toast.expire(first);
-        assert!(toast.current.is_some(), "a stale expiry must not dismiss");
-
-        toast.expire(second);
-        assert!(toast.current.is_none());
-    }
-
-    #[test]
-    fn snapshots_only_apply_to_the_matching_trimmed_query_and_scope() {
-        let folder = SearchScope::Folder(FolderId("inbox".into()));
-        let snapshot = ModelSnapshot {
-            search_query: "cats".into(),
-            search_scope: folder.clone(),
-            search_results: vec![SearchHit {
-                thread_id: ThreadId("thread".into()),
-                account_id: AccountId("personal".into()),
-                subject: "Cats".into(),
-                sender: "Ada".into(),
-                date: 1,
-            }],
-            ..ModelSnapshot::default()
-        };
-
-        assert!(snapshot_matches_search(&snapshot, "  cats  ", &folder));
-        assert!(!snapshot_matches_search(
-            &snapshot,
-            "cats",
-            &SearchScope::AllAccounts
-        ));
-        assert!(!snapshot_matches_search(&snapshot, "dogs", &folder));
-        assert!(!snapshot_matches_search(
-            &snapshot,
-            "   ",
-            &SearchScope::AllAccounts
-        ));
+/// Turn one cached conversation into the plain row the list component draws.
+pub fn row_view(conversation: &CoreConversationSummary, account_color: Option<Color>) -> ListRow {
+    ListRow {
+        unread: conversation.unread,
+        has_attachment: conversation.has_attachments,
+        count: conversation.message_count,
+        ..list_row_from_parts(
+            &conversation.sender,
+            &conversation.subject,
+            &conversation.snippet,
+            conversation.date,
+            account_color,
+        )
     }
 }
+
+/// Turn one search hit into the same row shape as a conversation. Search hits
+/// carry only match metadata, so snippet aggregation and unread count are
+/// intentionally blank.
+pub fn search_row_view(hit: &SearchHit, account_color: Option<Color>) -> ListRow {
+    list_row_from_parts(&hit.sender, &hit.subject, "", hit.date, account_color)
+}
+
+/// A received picture shown in a dialog instead of an external viewer.
+#[derive(Debug, Clone)]
+pub struct AttachmentPreview {
+    pub message: pige_core::mail::MessageId,
+    pub part: String,
+    pub filename: String,
+    pub handle: iced::widget::image::Handle,
+}
+
+#[cfg(test)]
+mod tests;

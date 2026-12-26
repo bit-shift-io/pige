@@ -195,13 +195,8 @@ mod tests {
     #[test]
     #[ignore = "requires a headless wgpu adapter; run explicitly with --ignored"]
     fn toast_hugs_its_text_height() {
-        use iced::advanced::{layout, renderer::Headless, widget::Tree};
-        let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-            iced::Font::DEFAULT,
-            16.0.into(),
-            None,
-        ))
-        .expect("headless wgpu adapter");
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = crate::test_support::headless_renderer();
         let mut control = toast("Backup saved.");
         let mut tree = Tree::new(&control);
         let node = control.as_widget_mut().layout(

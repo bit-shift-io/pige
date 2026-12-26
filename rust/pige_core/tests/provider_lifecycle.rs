@@ -903,7 +903,7 @@ async fn imap_account_still_sends_after_upgrade() {
         .transport
         .add_transport(account.clone(), fake_transport());
 
-    let outcome = api::send_mail(outgoing(&account, "Still sends"))
+    let outcome = api::send_mail(outgoing(&account, "Still sends"), Vec::new())
         .await
         .expect("send after upgrade");
     assert!(!outcome.queued, "the message must be delivered, not queued");

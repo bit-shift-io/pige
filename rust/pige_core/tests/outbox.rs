@@ -408,6 +408,24 @@ fn drafts_round_trip_and_are_not_sent() {
     assert!(drafts(&store, None).unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn draft_list_rows_match_the_drafts_but_carry_no_message_blobs() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir);
+    seed_account(&store);
+
+    let draft = save_draft(&store, message("A draft")).unwrap();
+    // A queued message is not a draft and must not appear in the list rows.
+    queue_send(&store, message("Queued")).await.unwrap();
+
+    let rows = store.outbox_draft_rows().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, draft);
+    assert_eq!(rows[0].message.subject, "A draft");
+    assert!(rows[0].raw.is_none());
+    assert!(rows[0].prepared.as_ref().is_none_or(|p| p.raw.is_none()));
+}
+
 #[test]
 fn a_failed_append_keeps_the_raw_message_for_a_retry() {
     let dir = TempDir::new().unwrap();
@@ -575,7 +593,9 @@ async fn api_queues_when_smtp_is_offline_and_sync_retries() {
     harness.add_transport(&id);
     harness.factory.fail_smtp(id.clone());
 
-    let outcome = api::send_mail(api_message(id.clone())).await.unwrap();
+    let outcome = api::send_mail(api_message(id.clone()), Vec::new())
+        .await
+        .unwrap();
     assert!(outcome.queued);
     assert!(harness.factory.sent_raw().is_empty());
     let queued = harness.store().outbox_items(Some(&id)).unwrap();
@@ -597,7 +617,9 @@ async fn api_sends_online_and_appends_to_sent_once() {
     harness.add_transport(&id);
     api::sync_account(&id).await.unwrap();
 
-    let outcome = api::send_mail(api_message(id.clone())).await.unwrap();
+    let outcome = api::send_mail(api_message(id.clone()), Vec::new())
+        .await
+        .unwrap();
     assert!(!outcome.queued);
     assert_eq!(harness.factory.sent_raw().len(), 1);
 
@@ -624,7 +646,7 @@ async fn api_reports_a_permanent_mime_failure_instead_of_queueing() {
 
     let mut message = api_message(id.clone());
     message.to = vec![Address::new(None, "ada..b@example.com")];
-    let error = api::send_mail(message)
+    let error = api::send_mail(message, Vec::new())
         .await
         .expect_err("permanent MIME failure");
     assert!(error.contains("invalid address"), "{error}");
@@ -650,7 +672,8 @@ async fn sync_flush_cannot_uncertain_an_in_flight_smtp_send() {
         .pause_smtp_send(started.clone(), pause.clone());
 
     let send_id = id.clone();
-    let sending = tokio::spawn(async move { api::send_mail(api_message(send_id)).await });
+    let sending =
+        tokio::spawn(async move { api::send_mail(api_message(send_id), Vec::new()).await });
     let permit = started.acquire().await.unwrap();
     drop(permit);
 
@@ -701,7 +724,9 @@ async fn imap_unreachable_still_delivers_and_leaves_only_the_sent_copy_pending()
     api::sync_account(&id).await.unwrap();
 
     harness.factory.fail_imap(id.clone());
-    let outcome = api::send_mail(api_message(id.clone())).await.unwrap();
+    let outcome = api::send_mail(api_message(id.clone()), Vec::new())
+        .await
+        .unwrap();
     assert!(!outcome.queued);
     assert_eq!(harness.factory.sent_raw().len(), 1);
     let entry = harness.store().outbox_items(Some(&id)).unwrap().remove(0);
@@ -738,7 +763,7 @@ async fn a_saved_draft_is_appended_to_the_drafts_folder() {
     let id = harness.add_account().await;
     harness.add_transport(&id);
 
-    let _draft = api::save_draft(api_message(id.clone())).unwrap();
+    let _draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
 
     // The save pushes promptly while online: the draft lands in the IMAP
     // Drafts folder, not anywhere else.
@@ -776,13 +801,13 @@ async fn an_edit_replaces_the_server_draft_copy_and_keeps_the_message_id() {
         },
     );
 
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     let first = harness.wait_for_draft_append(&id).await;
     let message_id = raw_message_id(&first.append_calls[0].1).expect("draft Message-ID");
 
     let mut edited = api_message(id.clone());
     edited.subject = "Edited".to_string();
-    api::update_draft(&draft, edited).unwrap();
+    api::update_draft(&draft, edited, api::draft_attachments(&draft).unwrap()).unwrap();
 
     // The replacement appends fresh bytes and removes the copy found before
     // the append — never the new one.
@@ -823,7 +848,7 @@ async fn a_discard_removes_the_server_draft_copy() {
         },
     );
 
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     harness.wait_for_draft_append(&id).await;
 
     api::discard_draft(&draft).unwrap();
@@ -859,7 +884,7 @@ async fn a_draft_discarded_offline_does_not_resurrect() {
     );
 
     // A pushed draft: the fake server holds the copy in Drafts.
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     let pushed = harness.wait_for_draft_append(&id).await;
 
     // Discard while the account cannot reach the provider: the local row is
@@ -916,7 +941,7 @@ async fn a_pending_discard_blocks_reimport_even_when_the_delete_fails() {
         },
     );
 
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     let pushed = harness.wait_for_draft_append(&id).await;
 
     // Discard while offline: the local row is gone, the server copy is not.
@@ -965,12 +990,16 @@ async fn sending_a_synced_draft_removes_its_server_copy() {
         },
     );
 
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     harness.wait_for_draft_append(&id).await;
 
-    let outcome = api::send_draft(&draft, api_message(id.clone()))
-        .await
-        .unwrap();
+    let outcome = api::send_draft(
+        &draft,
+        api_message(id.clone()),
+        api::draft_attachments(&draft).unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(!outcome.queued);
     assert_eq!(
         harness.factory.sent_raw().len(),
@@ -1015,7 +1044,7 @@ async fn offline_draft_saves_queue_and_push_on_reconnect() {
     harness.add_transport(&id);
     harness.factory.fail_imap(id.clone());
 
-    let _draft = api::save_draft(api_message(id.clone())).unwrap();
+    let _draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
 
     // The push cannot run while the server is unreachable. With IMAP down no
     // APPEND can happen at all, and the row keeps owing its push.
@@ -1065,7 +1094,7 @@ async fn an_uncertain_send_never_pushes_or_deletes_drafts() {
 
     // A pushed draft that is then handed to the send path and interrupted
     // mid-submission becomes Uncertain, exactly like any other send.
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     harness.wait_for_draft_append(&id).await;
     let pushes = harness
         .factory
@@ -1664,7 +1693,12 @@ async fn a_webmail_draft_appears_in_the_draft_list_and_can_be_opened_edited_and_
     // replaced, never duplicated.
     let mut edited = api_message(id.clone());
     edited.subject = "Edited in pige".to_string();
-    api::update_draft(&draft_id, edited).unwrap();
+    api::update_draft(
+        &draft_id,
+        edited,
+        api::draft_attachments(&draft_id).unwrap(),
+    )
+    .unwrap();
     harness.wait_for_draft_appends(&id, 1).await;
     let transport = harness.factory.transport(&id).await.unwrap();
     assert_eq!(
@@ -1676,7 +1710,13 @@ async fn a_webmail_draft_appears_in_the_draft_list_and_can_be_opened_edited_and_
     // Sending goes through the normal path.
     let mut sending = api_message(id.clone());
     sending.subject = "Edited in pige".to_string();
-    let outcome = api::send_draft(&draft_id, sending).await.unwrap();
+    let outcome = api::send_draft(
+        &draft_id,
+        sending,
+        api::draft_attachments(&draft_id).unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(!outcome.queued);
     assert_eq!(harness.factory.sent_raw().len(), 1);
 }
@@ -1691,7 +1731,7 @@ async fn a_sync_pass_never_repushes_a_draft_it_pulled_over() {
     let id = harness.add_account().await;
     harness.add_transport(&id);
 
-    let _draft = api::save_draft(api_message(id.clone())).unwrap();
+    let _draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     harness.wait_for_draft_append(&id).await;
     let appends = harness
         .factory
@@ -1785,9 +1825,13 @@ async fn a_webmail_draft_with_attachments_imports_and_sends_them() {
     assert_eq!(parts[0].bytes, b"attachment bytes");
 
     // Sending the draft delivers the attachment with it.
-    let outcome = api::send_draft(&imported.id, imported.message.clone())
-        .await
-        .unwrap();
+    let outcome = api::send_draft(
+        &imported.id,
+        imported.message.clone(),
+        api::draft_attachments(&imported.id).unwrap(),
+    )
+    .await
+    .unwrap();
     assert!(!outcome.queued, "the fake transport delivers immediately");
     let sent = harness.factory.sent_raw();
     assert_eq!(sent.len(), 1);
@@ -1829,7 +1873,12 @@ async fn editing_an_imported_draft_keeps_its_attachments() {
     // replace the server copy with one that silently lost the file.
     let mut edited = imported.message.clone();
     edited.body = "Edited body.".to_string();
-    api::update_draft(&imported.id, edited).unwrap();
+    api::update_draft(
+        &imported.id,
+        edited,
+        api::draft_attachments(&imported.id).unwrap(),
+    )
+    .unwrap();
     // The imported copy came from the fixture (no append); the edit's push is
     // the replace that must still carry the attachment.
     let transport = harness.wait_for_draft_appends(&id, 1).await;
@@ -1848,7 +1897,7 @@ async fn api_drafts_round_trip_and_appear_in_the_snapshot() {
     let harness = ApiHarness::new();
     let id = harness.add_account().await;
 
-    let draft = api::save_draft(api_message(id.clone())).unwrap();
+    let draft = api::save_draft(api_message(id.clone()), Vec::new()).unwrap();
     let snapshot = api::snapshot();
     assert_eq!(snapshot.drafts.len(), 1);
     assert_eq!(snapshot.drafts[0].id, draft);
@@ -1858,7 +1907,7 @@ async fn api_drafts_round_trip_and_appear_in_the_snapshot() {
 
     let mut edited = api_message(id);
     edited.subject = "Edited".to_string();
-    api::update_draft(&draft, edited).unwrap();
+    api::update_draft(&draft, edited, api::draft_attachments(&draft).unwrap()).unwrap();
     assert_eq!(
         api::draft(&draft).unwrap().unwrap().message.subject,
         "Edited"
@@ -1867,4 +1916,113 @@ async fn api_drafts_round_trip_and_appear_in_the_snapshot() {
     let snapshot = api::discard_draft(&draft).unwrap();
     assert!(snapshot.drafts.is_empty());
     assert!(api::draft(&draft).unwrap().is_none());
+}
+
+/// Files attached while composing travel with the draft: they are saved, come
+/// back when the draft reopens, drop out when the user removes them, and only
+/// the kept ones are delivered.
+#[tokio::test]
+async fn composed_attachments_survive_save_edit_and_send() {
+    let _guard = API_LOCK.lock().await;
+    let harness = ApiHarness::new();
+    let id = harness.add_account().await;
+
+    let keep = api::outgoing_attachment("keep-me.txt", b"kept payload".to_vec());
+    let drop = api::outgoing_attachment("drop-me.txt", b"dropped payload".to_vec());
+    assert_eq!(keep.content_type, "text/plain");
+
+    let draft = api::save_draft(api_message(id.clone()), vec![keep.clone(), drop.clone()]).unwrap();
+    let saved = api::draft_attachments(&draft).unwrap();
+    assert_eq!(
+        saved
+            .iter()
+            .map(|part| part.filename.as_str())
+            .collect::<Vec<_>>(),
+        ["keep-me.txt", "drop-me.txt"],
+        "a reopened draft gets its files back, in order"
+    );
+    assert_eq!(saved[0].bytes, b"kept payload");
+
+    // The user removes one file and saves again.
+    api::update_draft(&draft, api_message(id.clone()), vec![keep.clone()]).unwrap();
+    let saved = api::draft_attachments(&draft).unwrap();
+    assert_eq!(saved.len(), 1, "the removed file is gone from the draft");
+    assert_eq!(saved[0].filename, "keep-me.txt");
+
+    let outcome = api::send_draft(&draft, api_message(id.clone()), saved)
+        .await
+        .unwrap();
+    assert!(!outcome.queued);
+    let sent = harness.factory.sent_raw();
+    assert_eq!(sent.len(), 1);
+    let text = String::from_utf8_lossy(&sent[0]);
+    assert!(text.contains("keep-me.txt"), "the kept file is delivered");
+    assert!(!text.contains("drop-me.txt"), "the removed file is not");
+}
+
+#[tokio::test]
+async fn a_new_message_sends_its_attachments() {
+    let _guard = API_LOCK.lock().await;
+    let harness = ApiHarness::new();
+    let id = harness.add_account().await;
+    let file = api::outgoing_attachment("../../etc/invoice.pdf", b"%PDF-1.4".to_vec());
+    assert_eq!(
+        file.filename, "invoice.pdf",
+        "the name is one safe component"
+    );
+    assert_eq!(file.content_type, "application/pdf");
+
+    let outcome = api::send_mail(api_message(id.clone()), vec![file])
+        .await
+        .unwrap();
+    assert!(!outcome.queued);
+    let sent = harness.factory.sent_raw();
+    assert!(String::from_utf8_lossy(&sent[0]).contains("invoice.pdf"));
+}
+
+#[tokio::test]
+async fn an_oversized_attachment_is_refused_before_anything_is_saved() {
+    let _guard = API_LOCK.lock().await;
+    let harness = ApiHarness::new();
+    let id = harness.add_account().await;
+    let big = api::outgoing_attachment("big.bin", vec![0u8; 26 * 1024 * 1024]);
+
+    let error = api::save_draft(api_message(id.clone()), vec![big]).expect_err("over the cap");
+    assert!(
+        error.contains("too large") || error.contains("limit"),
+        "{error}"
+    );
+    assert!(
+        api::list_drafts().unwrap().is_empty(),
+        "no half-saved draft"
+    );
+}
+
+#[tokio::test]
+async fn attaching_a_file_checks_its_size_before_reading_it() {
+    let directory = std::env::temp_dir().join(format!("pige-attach-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let small = directory.join("notes.csv");
+    std::fs::write(&small, b"a,b\n1,2\n").unwrap();
+    let part = api::attachment_from_file(&small).await.unwrap();
+    assert_eq!(part.filename, "notes.csv");
+    assert_eq!(part.content_type, "text/csv");
+    assert_eq!(part.bytes, b"a,b\n1,2\n");
+
+    // A sparse 26 MiB file: refused from its metadata, never read.
+    let huge = directory.join("huge.bin");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(26 * 1024 * 1024)
+        .unwrap();
+    let error = api::attachment_from_file(&huge).await.unwrap_err();
+    assert!(error.contains("25 MB"), "{error}");
+
+    let missing = api::attachment_from_file(&directory.join("gone.txt"))
+        .await
+        .unwrap_err();
+    assert!(missing.contains("gone.txt"), "{missing}");
+    let folder = api::attachment_from_file(&directory).await.unwrap_err();
+    assert!(folder.contains("not a regular file"), "{folder}");
+    let _ = std::fs::remove_dir_all(&directory);
 }

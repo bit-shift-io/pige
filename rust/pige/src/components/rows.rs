@@ -132,16 +132,16 @@ pub enum RowSurface {
 }
 
 /// A three-line conversation row on the plain pane surface.
-pub fn list_row<'a>(item: ListRow, on_press: Message) -> Element<'a, Message> {
+pub fn list_row<'a>(item: &ListRow, on_press: Message) -> Element<'a, Message> {
     list_row_on(item, on_press, RowSurface::Plain)
 }
 
 /// The same row, raised onto the shared card surface.
-pub fn list_row_card<'a>(item: ListRow, on_press: Message) -> Element<'a, Message> {
+pub fn list_row_card<'a>(item: &ListRow, on_press: Message) -> Element<'a, Message> {
     list_row_on(item, on_press, RowSurface::Card)
 }
 
-fn list_row_on<'a>(item: ListRow, on_press: Message, surface: RowSurface) -> Element<'a, Message> {
+fn list_row_on<'a>(item: &ListRow, on_press: Message, surface: RowSurface) -> Element<'a, Message> {
     let palette = theme::active();
     let sender_style = palette.role(TextRole::LabelLarge);
     let subject_style = palette.role(TextRole::BodyMedium);
@@ -260,11 +260,12 @@ fn list_row_on<'a>(item: ListRow, on_press: Message, surface: RowSurface) -> Ele
         layered = layered.push_under(edge_strip(palette.primary, Side::Right, radius));
     }
 
+    let unread = item.unread;
     let inner = container(layered).width(Fill);
     let inner = match surface {
         RowSurface::Plain => inner.style(move |_| container::Style {
             background: Some(
-                if item.unread {
+                if unread {
                     palette.surface_container
                 } else {
                     Color::TRANSPARENT
@@ -389,7 +390,7 @@ pub fn section_header<'a>(
 /// `motion`, each row follows the list's elastic overscroll. `footer` (such
 /// as "Load older") goes after the last row.
 pub(crate) fn message_rows<'a>(
-    rows: Vec<(ListRow, Message)>,
+    rows: Vec<(&ListRow, Message)>,
     style: pige_core::settings::ListStyle,
     motion: Option<&crate::components::elastic_scroll::Motion>,
     footer: Option<Element<'a, Message>>,
@@ -481,8 +482,8 @@ mod tests {
     #[ignore = "requires a headless wgpu adapter; run explicitly with --ignored"]
     fn a_paperclip_does_not_push_the_subject_down() {
         use iced::advanced::widget::Operation;
-        use iced::advanced::{Layout, layout, renderer::Headless, widget::Tree};
-        use iced::{Font, Rectangle, Size};
+        use iced::advanced::{Layout, layout, widget::Tree};
+        use iced::{Rectangle, Size};
 
         #[derive(Default)]
         struct Texts(Vec<(String, Rectangle)>);
@@ -495,16 +496,11 @@ mod tests {
             }
         }
 
-        let renderer = futures::executor::block_on(<iced::Renderer as Headless>::new(
-            Font::DEFAULT,
-            16.0.into(),
-            None,
-        ))
-        .expect("headless wgpu adapter");
+        let renderer = crate::test_support::headless_renderer();
 
         let subject_y = |has_attachment: bool| {
             let mut element = list_row(
-                ListRow {
+                &ListRow {
                     initials: "AL".into(),
                     avatar_color: Color::from_rgb8(0x67, 0x50, 0xa4),
                     sender: "Ada Lovelace".into(),

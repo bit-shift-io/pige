@@ -118,8 +118,8 @@ pub fn notice_bar<'a>(message: &str) -> Element<'a, Message> {
 }
 
 /// A centred spinner standing in for content that is still loading.
-pub fn loading<'a>(spin_phase: f32) -> Element<'a, Message> {
-    container(crate::components::spinner(spin_phase))
+pub fn loading<'a>() -> Element<'a, Message> {
+    container(crate::components::spinner())
         .center_x(Fill)
         .padding(theme::active().space.lg)
         .into()

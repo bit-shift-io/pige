@@ -53,7 +53,6 @@ impl std::fmt::Debug for Password {
 // model, and boxing it would only move the allocation to every match arm.
 #[allow(clippy::large_enum_variant)]
 pub enum Message {
-    Spin,
     /// A fresh view of the cache.
     Snapshot(ModelSnapshot),
     Resized(Size),
@@ -167,10 +166,22 @@ pub enum Message {
     },
     /// One attachment was written (or failed) at the chosen destination.
     AttachmentSaved(Result<std::path::PathBuf, String>),
+    /// Show a received picture in a dialog.
+    PreviewAttachment {
+        message: MessageId,
+        part: String,
+        filename: String,
+    },
+    /// The previewed picture's file is ready (or could not be fetched).
+    AttachmentPreviewReady(Result<crate::app::AttachmentPreview, String>),
+    CloseAttachmentPreview,
     /// The reader's "Save all": open the native folder picker.
-    SaveAllAttachments,
+    SaveAllAttachments(MessageId),
     /// The Save all folder picker returned. `None` means the user cancelled.
-    SaveAllFolderChosen(Option<std::path::PathBuf>),
+    SaveAllFolderChosen {
+        message: MessageId,
+        directory: Option<std::path::PathBuf>,
+    },
     /// The Save all batch finished, with the files it wrote.
     AttachmentsSaved(Result<Vec<std::path::PathBuf>, String>),
     /// The Android SAF document/tree picker returned for a pending save.
@@ -226,6 +237,13 @@ pub enum Message {
     RecipientSuggestionDismissed(RecipientRequestKey),
     ComposeBody(iced::widget::text_editor::Action),
     ComposeSend,
+    /// Open the file picker to attach files to the open composer.
+    ComposeAttach,
+    /// Files chosen in the picker or dropped on the window.
+    ComposeFilesPicked(Vec<std::path::PathBuf>),
+    /// The picked files, read (or refused) one by one.
+    ComposeAttachmentsRead(Vec<Result<pige_core::providers::SubmissionAttachment, String>>),
+    ComposeRemoveAttachment(String),
     ComposeSent(Result<pige_core::api::SendOutcome, String>),
     ComposeSaveDraft,
     ComposeSaved(Result<OutboxId, String>),
@@ -382,6 +400,8 @@ pub enum Message {
         generation: u64,
         result: Result<pige_core::api::DeliveryPreview, pige_core::api::DeliveryPreviewError>,
     },
+    /// Show or hide the typed password on the account form.
+    TogglePasswordVisible,
     AccountPasswordChanged(Password),
     AccountPresetChanged(ProviderPreset),
     AccountImapSecurityChanged(Security),

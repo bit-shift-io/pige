@@ -7,6 +7,8 @@
 
 pub use crate::fonts::ICON_FONT as FONT;
 
+pub const VISIBILITY: char = '\u{e6bd}';
+pub const VISIBILITY_OFF: char = '\u{e6be}';
 pub const MENU: char = '\u{e3dc}';
 pub const SEARCH: char = '\u{e567}';
 pub const CLOSE: char = '\u{e16a}';
@@ -18,6 +20,7 @@ pub const BACKUP: char = '\u{e0c6}';
 pub const RESTORE: char = '\u{e534}';
 pub const MARK_UNREAD: char = '\u{e3d0}';
 pub const ATTACH_FILE: char = '\u{e0b1}';
+pub const IMAGE: char = '\u{e3f4}';
 pub const SAVE_AS: char = '\u{f0563}';
 pub const FOLDER: char = '\u{e2a3}';
 pub const INBOX: char = '\u{e33a}';
@@ -69,6 +72,7 @@ mod tests {
         assert_eq!(INBOX, '\u{e33a}');
         assert_eq!(SEND, '\u{e571}');
         assert_eq!(ATTACH_FILE, '\u{e0b1}');
+        assert_eq!(IMAGE, '\u{e3f4}');
         assert_eq!(SAVE_AS, '\u{f0563}');
         assert_eq!(EXPAND_MORE, '\u{e246}');
         assert_eq!(PRINT, '\u{e8ad}');

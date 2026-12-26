@@ -19,15 +19,15 @@ pub use draft_sync::{DraftPullReport, flush_draft_pushes, pull_drafts, push_draf
 pub use outbox::{
     DraftSync, DraftSyncState, OutboxEntry, OutboxId, OutboxReport, OutboxState, discard_draft,
     drafts, flush_outbox, flush_outbox_smtp_only, list_outbox, outbox_entry, queue_send,
-    save_draft, update_draft,
+    save_draft, save_draft_with_parts, update_draft, update_draft_with_parts,
 };
 pub use submission::{
     MAX_SUBMISSION_ATTACHMENT_BYTES, SubmissionObserver, SubmissionState, flush_provider_outbox,
     flush_provider_outbox_with_observer, queue_submission, validate_attachments,
 };
 
-/// A plain-text message ready to be sent. Attachments are intentionally absent
-/// in v1; the reader still displays received attachments.
+/// A plain-text message ready to be sent. Attachments travel beside it as
+/// structured parts (see `SubmissionAttachment`), not inside this struct.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OutgoingMessage {
     pub account_id: AccountId,

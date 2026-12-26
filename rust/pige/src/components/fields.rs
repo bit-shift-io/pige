@@ -30,12 +30,23 @@ pub fn text_field<'a>(
 /// The same field with every typed character masked. Used for account
 /// passwords; the value never leaves the UI state except through the API's
 /// credential call.
+///
+/// An eye button at the end of the field shows the text while `revealed`;
+/// `on_toggle` flips that choice.
 pub fn password_field<'a>(
     label: &str,
     value: &'a str,
+    revealed: bool,
+    on_toggle: Message,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
-    field(label, value, true, on_input)
+    let (glyph, tip) = if revealed {
+        (crate::icons::VISIBILITY_OFF, "Hide password")
+    } else {
+        (crate::icons::VISIBILITY, "Show password")
+    };
+    let eye = crate::components::icon_button(glyph, tip, on_toggle);
+    field_with(label, value, !revealed, Some(eye), on_input)
 }
 
 /// A bare single-line input for a [`compose_line`].
@@ -94,6 +105,16 @@ fn field<'a>(
     secure: bool,
     on_input: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
+    field_with(label, value, secure, None, on_input)
+}
+
+fn field_with<'a>(
+    label: &str,
+    value: &'a str,
+    secure: bool,
+    trailing: Option<Element<'a, Message>>,
+    on_input: impl Fn(String) -> Message + 'a,
+) -> Element<'a, Message> {
     let palette = theme::active();
     let label_style = palette.role(TextRole::LabelMedium);
     let value_style = palette.role(TextRole::BodyLarge);
@@ -107,9 +128,14 @@ fn field<'a>(
         .padding([palette.space.sm, 0.0])
         .style(palette.text_input());
 
+    let mut line = iced::widget::row![container(input_underline(input, palette)).width(Fill)]
+        .align_y(Alignment::Center);
+    if let Some(trailing) = trailing {
+        line = line.push(trailing);
+    }
     column![
         styled_text(label, label_style, palette.on_surface_variant),
-        container(input_underline(input, palette))
+        container(line)
             .center_y(palette.metrics.field_height - label_style.line_height)
             .width(Fill),
     ]

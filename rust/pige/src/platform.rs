@@ -537,8 +537,8 @@ pub(crate) enum PendingSave {
         filename: String,
         content_type: String,
     },
-    /// The reader's Save all: the target receives every open message part.
-    All,
+    /// One message's Save all: the target receives every part of `message`.
+    All { message: pige_core::mail::MessageId },
 }
 
 /// The single in-flight save dialog. A newer launch supersedes an older one;
@@ -559,6 +559,19 @@ pub(crate) fn record_pending_save(request: String, pending: PendingSave) {
     *PENDING_SAVE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((request, pending));
+}
+
+/// The message a pending Save all belongs to, without consuming the request.
+pub(crate) fn pending_save_all_message(request: &str) -> Option<pige_core::mail::MessageId> {
+    let pending = PENDING_SAVE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match pending.as_ref() {
+        Some((pending_request, PendingSave::All { message })) if pending_request == request => {
+            Some(message.clone())
+        }
+        _ => None,
+    }
 }
 
 /// Take the pending save only when it matches `request`. A result for a

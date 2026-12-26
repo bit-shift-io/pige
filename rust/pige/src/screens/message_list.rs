@@ -5,9 +5,7 @@ use iced::{Element, Fill, Length};
 use pige_core::mail::FolderKind;
 use pige_core::settings::ListStyle;
 
-use crate::app::{
-    App, account_color, account_for_folder, avatar_color, format_list_date, initials, row_view,
-};
+use crate::app::{App, account_for_folder, avatar_color, format_list_date, initials};
 use crate::components::collapsing_bar;
 use crate::components::elastic_scroll::{self, Policy};
 use crate::components::{self, ButtonVariant, ListRow, PaneTone};
@@ -31,7 +29,7 @@ pub fn list_pane<'a>(
     // Syncing without shifting the list (only a pull moves the list).
     let mut actions: Vec<Element<'a, Message>> = Vec::new();
     if app.syncing() {
-        actions.push(components::toolbar_spinner(app.spin_phase as f32));
+        actions.push(components::toolbar_spinner());
     } else {
         actions.push(components::icon_button(
             icons::REFRESH,
@@ -109,16 +107,13 @@ pub fn list_pane<'a>(
         let (title, body) = folder_empty_copy(app);
         pane = pane.push(components::empty_state(&title, &body));
     } else {
-        let rows = app
-            .snapshot
-            .conversations
+        let cached = app.conversation_rows();
+        let rows = cached
             .iter()
-            .map(|conversation| {
+            .zip(&app.snapshot.conversations)
+            .map(|(row, conversation)| {
                 (
-                    row_view(
-                        conversation,
-                        account_color(&app.snapshot, &conversation.account_id),
-                    ),
+                    row,
                     Message::OpenConversation(conversation.thread_id.clone()),
                 )
             })
@@ -253,6 +248,10 @@ fn draft_rows<'a>(
         };
         rows.push((row, Message::OpenDraft(draft.id.clone())));
     }
+    let rows = rows
+        .iter()
+        .map(|(row, message)| (row, message.clone()))
+        .collect();
     components::message_rows(rows, style, None, None)
 }
 

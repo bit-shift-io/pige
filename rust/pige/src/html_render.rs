@@ -55,7 +55,7 @@ pub struct HtmlState {
     /// Messages with no HTML part: always the simplified view.
     pub plain: HashSet<MessageId>,
     /// Messages whose render failed, with the reason.
-    pub failed: Vec<(MessageId, String)>,
+    pub failed: std::collections::HashMap<MessageId, String>,
     /// Messages the user switched to the simplified view.
     pub simplified: HashSet<MessageId>,
     /// Messages the user allowed to load remote images.
@@ -110,7 +110,7 @@ impl App {
         if !matches!(latest.body, Some(MessageBody::Document(_)))
             || self.html.plain.contains(&latest.id)
             || self.html.simplified.contains(&latest.id)
-            || self.html.failed.iter().any(|(id, _)| *id == latest.id)
+            || self.html.failed.contains_key(&latest.id)
         {
             return None;
         }
@@ -142,11 +142,7 @@ impl App {
     }
 
     pub(crate) fn html_failure(&self, message: &MessageId) -> Option<&str> {
-        self.html
-            .failed
-            .iter()
-            .find(|(id, _)| id == message)
-            .map(|(_, reason)| reason.as_str())
+        self.html.failed.get(message).map(String::as_str)
     }
 
     /// Start the render the reader needs, unless it is shown or running.
@@ -188,11 +184,11 @@ impl App {
             }
             Err(error) => {
                 log::warn!("HTML render failed: {error}");
-                self.html.failed.retain(|(id, _)| *id != key.message);
-                self.html.failed.push((key.message, error));
-                if self.html.failed.len() > 64 {
-                    self.html.failed.remove(0);
+                // Bounded: forget everything rather than grow without limit.
+                if self.html.failed.len() >= 64 {
+                    self.html.failed.clear();
                 }
+                self.html.failed.insert(key.message, error);
             }
         }
         self.ensure_html_render()
@@ -204,7 +200,7 @@ impl App {
             self.html.simplified.insert(message.clone());
         }
         // Retrying after a failure is part of switching back.
-        self.html.failed.retain(|(id, _)| *id != message);
+        self.html.failed.remove(&message);
     }
 
     /// Resolve a tap on a page to a link, off the UI thread.

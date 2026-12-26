@@ -8,6 +8,7 @@ use crate::app::App;
 use crate::components::{self, PaneTone};
 use crate::layout::{Breakpoint, LIST_WIDTH, NAV_WIDTH, Panes, panes_for};
 use crate::message::Message;
+use crate::overlay::Overlay;
 use crate::theme;
 
 impl App {
@@ -40,43 +41,8 @@ impl App {
         if self.toast.current.is_some() {
             root = stack![root, self.toast_overlay()].into();
         }
-        if self.reader_menu_open {
-            root = stack![
-                root,
-                crate::screens::reader::reader_menu(self, self.reader_pane_width(breakpoint))
-            ]
-            .into();
-        }
-        if self.move_picker_open {
-            root = stack![root, crate::screens::reader::move_picker_modal(self)].into();
-        }
-        if self.delete_confirm_open {
-            root = stack![root, crate::screens::reader::delete_confirm_modal()].into();
-        }
-        if let Some(names) = &self.restore_picker {
-            root = stack![root, crate::screens::advanced::restore_picker_modal(names)].into();
-        }
-        if let Some(name) = &self.restore_confirm {
-            root = stack![root, crate::screens::advanced::restore_confirm_modal(name)].into();
-        }
-        if self.confirm_reset {
-            root = stack![root, crate::screens::advanced::reset_confirm_modal()].into();
-        }
-        if let Some(confirm) = &self.learning_confirm {
-            let paused = match confirm {
-                crate::app::LearningConfirm::Clear(id)
-                | crate::app::LearningConfirm::Rebuild(id) => self
-                    .snapshot
-                    .accounts
-                    .iter()
-                    .find(|account| &account.id == id)
-                    .is_some_and(|account| account.learning_paused),
-            };
-            root = stack![
-                root,
-                crate::screens::settings::learning_confirm_modal(confirm, paused)
-            ]
-            .into();
+        if let Some(overlay) = &self.overlay {
+            root = stack![root, self.overlay_view(overlay, breakpoint)].into();
         }
         if panes.nav && breakpoint != Breakpoint::Expanded {
             root = stack![root, self.drawer()].into();
@@ -90,6 +56,37 @@ impl App {
             .height(Fill)
             .padding(self.insets)
             .into()
+    }
+
+    /// The modal drawn over everything but the navigation drawer.
+    fn overlay_view<'a>(
+        &'a self,
+        overlay: &'a Overlay,
+        breakpoint: Breakpoint,
+    ) -> Element<'a, Message> {
+        use crate::screens::{advanced, reader, settings};
+        match overlay {
+            Overlay::ReaderMenu => reader::reader_menu(self, self.reader_pane_width(breakpoint)),
+            Overlay::AttachmentPreview(preview) => reader::attachment_preview_modal(preview),
+            Overlay::MovePicker => reader::move_picker_modal(self),
+            Overlay::DeleteConfirm => reader::delete_confirm_modal(),
+            Overlay::RestorePicker(names) => advanced::restore_picker_modal(names),
+            Overlay::RestoreConfirm(name) => advanced::restore_confirm_modal(name),
+            Overlay::ResetConfirm => advanced::reset_confirm_modal(),
+            Overlay::LearningConfirm(confirm) => {
+                let id = match confirm {
+                    crate::app::LearningConfirm::Clear(id)
+                    | crate::app::LearningConfirm::Rebuild(id) => id,
+                };
+                let paused = self
+                    .snapshot
+                    .accounts
+                    .iter()
+                    .find(|account| &account.id == id)
+                    .is_some_and(|account| account.learning_paused);
+                settings::learning_confirm_modal(confirm, paused)
+            }
+        }
     }
 
     fn content(&self, breakpoint: Breakpoint, panes: Panes) -> Element<'_, Message> {
@@ -180,7 +177,7 @@ impl App {
         let palette = theme::active();
         let reader = crate::screens::reader::reader_pane(self, self.reader_pane_width(breakpoint));
         let mut column = iced::widget::column![reader].width(Fill).height(Fill);
-        if !self.compose_collapsed {
+        if !self.dock.collapsed {
             let hairline = components::horizontal_divider();
             // A taller transparent hit area around the hairline keeps the
             // divider grabbable without pixel-hunting.
@@ -195,7 +192,7 @@ impl App {
             column = column.push(strip);
         }
         column = column.push(crate::screens::compose::docked_screen(self, compose));
-        if self.compose_dragging {
+        if self.dock.dragging {
             let overlay = MouseArea::new(container(space()).width(Fill).height(Fill))
                 .on_move(|point: iced::Point| Message::ComposeDividerDragged { y: point.y })
                 .on_release(Message::ComposeDividerReleased);
@@ -293,12 +290,92 @@ mod tests {
         // The docked shell (expanded and collapsed) builds without panic.
         app.size = iced::Size::new(1300.0, 800.0);
         let _ = app.view(window::Id::unique());
-        app.compose_collapsed = true;
+        app.dock.collapsed = true;
         let _ = app.view(window::Id::unique());
         // The mid-drag shell too: the column with its transparent drag
         // overlay mounted above it.
-        app.compose_collapsed = false;
+        app.dock.collapsed = false;
         let _ = app.update(Message::ComposeDividerGrabbed);
         let _ = app.view(window::Id::unique());
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+    use iced::window;
+    use pige_core::account::AccountId;
+    use pige_core::api::ConversationSummary;
+    use pige_core::mail::ThreadId;
+    use std::time::Instant;
+
+    /// What iced does per frame once the widget tree exists: rebuild the view,
+    /// diff it into the persistent tree (text stays cached) and lay it out.
+    fn warm_tree_frame(app: &App) {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = crate::test_support::headless_renderer();
+        let size = app.size;
+        let limits = layout::Limits::new(iced::Size::ZERO, size);
+        let mut element = app.view(window::Id::unique());
+        let mut tree = Tree::new(&element);
+        let _ = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut samples = Vec::new();
+        for _ in 0..100 {
+            let start = Instant::now();
+            let mut next = app.view(window::Id::unique());
+            tree.diff(next.as_widget());
+            let _ = next.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            samples.push(start.elapsed());
+        }
+        samples.sort_unstable();
+        let at = |q: usize| samples[samples.len() * q / 100];
+        println!(
+            "persistent tree, view+diff+layout: p10 {:?} p25 {:?} p50 {:?} p75 {:?} p90 {:?}",
+            at(10),
+            at(25),
+            at(50),
+            at(75),
+            at(90)
+        );
+    }
+
+    /// Measurement, not a gate: `cargo test -p pige --release view_build -- --ignored --nocapture`.
+    /// Builds the whole widget tree for a 200-row list, with the row cache warm
+    /// (what a spinner frame now pays) and cold (what it used to pay).
+    #[test]
+    #[ignore = "measurement"]
+    fn view_build_with_warm_and_cold_row_cache() {
+        let mut app = App::for_test();
+        app.size = iced::Size::new(1300.0, 900.0);
+        app.snapshot.conversations = (0..200)
+            .map(|index| ConversationSummary {
+                thread_id: ThreadId(format!("t{index}")),
+                account_id: AccountId("acc".into()),
+                subject: format!("Subject number {index} with some more words in it"),
+                sender: format!("Sender Name {index}"),
+                snippet: "A snippet of the body that fills the third line of the row.".into(),
+                date: 1_700_000_000 + i64::from(index),
+                unread: index % 3 == 0,
+                message_count: 1 + (index % 4) as u32,
+                has_attachments: index % 5 == 0,
+            })
+            .collect();
+        app.refresh_list_rows();
+
+        let time = |label: &str, app: &App| {
+            let start = Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(app.view(window::Id::unique()));
+            }
+            println!("{label}: {:?} per view()", start.elapsed() / 100);
+        };
+        time("warm row cache", &app);
+        warm_tree_frame(&app);
+        // A revision mismatch forces the per-frame fallback (the old behaviour).
+        app.list_rows = Default::default();
+        app.snapshot.revision = 1;
+        time("cold (rows rebuilt every frame)", &app);
     }
 }

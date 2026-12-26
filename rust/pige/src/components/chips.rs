@@ -77,6 +77,7 @@ pub fn attachment_chip<'a>(
     size: u64,
     on_press: Message,
     on_save: Message,
+    on_preview: Option<Message>,
 ) -> Element<'a, Message> {
     let palette = theme::active();
     let name_style = palette.role(TextRole::LabelLarge);
@@ -116,9 +117,93 @@ pub fn attachment_chip<'a>(
     .style(attachment_chip_style(palette))
     .on_press(on_save);
 
+    let mut chip = row![open]
+        .spacing(palette.space.xs)
+        .align_y(Alignment::Center);
+    if let Some(on_preview) = on_preview {
+        let preview = button(
+            container(crate::components::icon(
+                icons::IMAGE,
+                palette.metrics.small_icon_size,
+                palette.on_surface_variant,
+            ))
+            .padding([0.0, palette.space.sm])
+            .center_y(palette.metrics.chip_height.max(name_style.line_height)),
+        )
+        .padding(0)
+        .style(attachment_chip_style(palette))
+        .on_press(on_preview);
+        chip = chip.push(crate::components::tooltip(
+            preview,
+            "Preview",
+            iced::widget::tooltip::Position::Top,
+        ));
+    }
+    chip.push(crate::components::tooltip(
+        save,
+        "Save…",
+        iced::widget::tooltip::Position::Top,
+    ))
+    .into()
+}
+
+/// A file about to be sent: glyph, name and size, with a trailing remove
+/// button. Unlike a received attachment there is nothing to open or save yet.
+pub fn compose_attachment_chip<'a>(
+    name: &str,
+    size: u64,
+    thumbnail: Option<iced::widget::image::Handle>,
+    on_remove: Message,
+) -> Element<'a, Message> {
+    let palette = theme::active();
+    let name_style = palette.role(TextRole::LabelLarge);
+    let size_style = palette.role(TextRole::LabelMedium);
+    let height = palette.metrics.chip_height.max(name_style.line_height);
+    // A picture shows itself; anything else shows the paperclip glyph.
+    let lead: Element<'a, Message> = match thumbnail {
+        Some(handle) => iced::widget::image(handle)
+            .width(height - 8.0)
+            .height(height - 8.0)
+            .content_fit(iced::ContentFit::Cover)
+            .into(),
+        None => crate::components::icon(
+            icons::ATTACH_FILE,
+            palette.metrics.small_icon_size,
+            palette.primary,
+        )
+        .into(),
+    };
+    let label = container(
+        row![
+            lead,
+            styled_text(name.to_string(), name_style, palette.on_surface),
+            styled_text(format_size(size), size_style, palette.on_surface_variant),
+        ]
+        .spacing(palette.space.sm)
+        .align_y(Alignment::Center),
+    )
+    .padding([0.0, palette.space.md])
+    .center_y(height)
+    .style(move |_| container::Style {
+        background: Some(palette.surface_container_high.into()),
+        border: iced::border::rounded(palette.radius.sm),
+        ..Default::default()
+    });
+    let remove = button(
+        container(crate::components::icon(
+            icons::CLOSE,
+            palette.metrics.small_icon_size,
+            palette.on_surface_variant,
+        ))
+        .padding([0.0, palette.space.sm])
+        .center_y(height),
+    )
+    .padding(0)
+    .style(attachment_chip_style(palette))
+    .on_press(on_remove);
     row![
-        open,
-        crate::components::tooltip(save, "Save…", iced::widget::tooltip::Position::Top),
+        label,
+        crate::components::tooltip(remove, "Remove", iced::widget::tooltip::Position::Top),
     ]
     .spacing(palette.space.xs)
     .align_y(Alignment::Center)

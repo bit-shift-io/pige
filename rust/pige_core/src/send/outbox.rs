@@ -179,6 +179,16 @@ const COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, body
      receipt_remote_thread, retry_count, retry_after, \
      draft_remote_id, draft_remote_folder, draft_sync_state, draft_provider_updated_at";
 
+/// [`COLUMNS`] with the two message blobs (`raw`, `prepared_raw`) replaced by
+/// NULL, in the same positions, so [`entry_from_row`] still reads the row. The
+/// blobs hold whole RFC822 messages with attachments; list views never need them.
+const LIST_COLUMNS: &str = "id, account_id, to_json, cc_json, bcc_json, subject, body, \
+     in_reply_to, references_json, NULL AS raw, state, error, created_at, updated_at, \
+     operation_id, backend, prepared_version, prepared_backend, NULL AS prepared_raw, \
+     prepared_reference, receipt_operation, receipt_remote_message, \
+     receipt_remote_thread, retry_count, retry_after, \
+     draft_remote_id, draft_remote_folder, draft_sync_state, draft_provider_updated_at";
+
 /// Optional learning payload committed with the once-only acceptance
 /// transition. Keeping it in the same transaction is what guarantees a replay
 /// cannot train the same submission twice.
@@ -356,6 +366,24 @@ impl Store {
         let conn = self.connection();
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query([account.map(|account| account.0.as_str())])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            items.push(entry_from_row(row)?);
+        }
+        Ok(items)
+    }
+
+    /// Saved drafts for list display, newest first. Filters in SQL and skips the
+    /// message blobs, so `raw` and `prepared` carry no bytes; use
+    /// [`Store::outbox_drafts`] or `outbox_item` when the full row is needed.
+    pub fn outbox_draft_rows(&self) -> Result<Vec<OutboxEntry>, StoreError> {
+        let sql = format!(
+            "SELECT {LIST_COLUMNS} FROM outbox WHERE state = 'draft'
+             ORDER BY updated_at DESC, id"
+        );
+        let conn = self.connection();
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query([])?;
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
             items.push(entry_from_row(row)?);
@@ -976,6 +1004,18 @@ pub fn save_draft(store: &Store, message: OutgoingMessage) -> Result<OutboxId, S
     store.insert_outbox(&message, OutboxState::Draft)
 }
 
+/// Save a new draft together with its attachments. The parts are validated
+/// against the submission caps before the row exists, so an oversized file
+/// never leaves a half-saved draft behind.
+pub fn save_draft_with_parts(
+    store: &Store,
+    message: OutgoingMessage,
+    attachments: &[SubmissionAttachment],
+) -> Result<OutboxId, StoreError> {
+    // The draft bytes are built lazily at push time from the stored parts.
+    store.insert_outbox_with_parts(&message, OutboxState::Draft, attachments)
+}
+
 /// Replace an existing draft's fields. The row keeps its id so the Drafts list
 /// stays stable while the user edits, and a pushed draft keeps its Message-ID
 /// and provider identity so the next push replaces the same provider copy.
@@ -984,7 +1024,35 @@ pub fn update_draft(
     id: &OutboxId,
     message: &OutgoingMessage,
 ) -> Result<(), StoreError> {
+    update_draft_inner(store, id, message, None)
+}
+
+/// Like [`update_draft`], but the row's attachments become exactly
+/// `attachments` (files the user removed are dropped, new ones added).
+pub fn update_draft_with_parts(
+    store: &Store,
+    id: &OutboxId,
+    message: &OutgoingMessage,
+    attachments: &[SubmissionAttachment],
+) -> Result<(), StoreError> {
+    super::submission::validate_attachments(attachments)?;
+    update_draft_inner(store, id, message, Some(attachments))
+}
+
+fn update_draft_inner(
+    store: &Store,
+    id: &OutboxId,
+    message: &OutgoingMessage,
+    attachments: Option<&[SubmissionAttachment]>,
+) -> Result<(), StoreError> {
     let current = store.outbox_entry(id)?;
+    if let Some(attachments) = attachments {
+        let conn = store.connection();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM outbox_parts WHERE outbox_id = ?1", [&id.0])?;
+        insert_parts(&tx, id, attachments)?;
+        tx.commit()?;
+    }
     store.connection().execute(
         "UPDATE outbox SET
              account_id = ?1, to_json = ?2, cc_json = ?3, bcc_json = ?4,
@@ -1021,6 +1089,15 @@ pub fn update_draft(
     // the edit, or the next push would replace the server copy with one that
     // silently lost them.
     let message_id = current.raw.as_deref().and_then(raw_message_id);
+    rebuild_draft_raw_with_id(store, id, message, message_id.as_deref())
+}
+
+fn rebuild_draft_raw_with_id(
+    store: &Store,
+    id: &OutboxId,
+    message: &OutgoingMessage,
+    message_id: Option<&str>,
+) -> Result<(), StoreError> {
     let parts = store.outbox_parts(id)?;
     let from = store
         .accounts()?
@@ -1032,8 +1109,8 @@ pub fn update_draft(
                 account.email,
             )
         });
-    let rebuilt = from
-        .and_then(|from| build_mime_for_draft(&from, message, &parts, message_id.as_deref()).ok());
+    let rebuilt =
+        from.and_then(|from| build_mime_for_draft(&from, message, &parts, message_id).ok());
     match rebuilt {
         Some(raw) => store.set_outbox_raw(id, &raw)?,
         None => store.clear_outbox_raw(id)?,
@@ -1062,8 +1139,8 @@ pub fn outbox_entry(store: &Store, id: &OutboxId) -> Result<Option<OutboxEntry>,
     store.outbox_entry(id)
 }
 
-/// Persist a message as `Queued` before any network work. The existing compose
-/// UI has no attachment picker, so it always passes an empty parts vector.
+/// Persist a message with no attachments as `Queued` before any network work.
+/// Callers with files use `queue_submission` with the parts.
 pub async fn queue_send(store: &Store, message: OutgoingMessage) -> Result<OutboxId, StoreError> {
     super::submission::queue_submission(store, message, Vec::new())
 }
