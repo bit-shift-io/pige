@@ -103,8 +103,9 @@ impl CollapsingBar {
 pub fn floating<'a>(bar: Element<'a, Message>, height: f32, hidden: f32) -> Element<'a, Message> {
     container(bar)
         .width(Fill)
+        // `align_bottom` would also reset the height, so set the alignment alone.
         .height((height - hidden).max(0.0))
-        .align_bottom(Fill)
+        .align_y(iced::alignment::Vertical::Bottom)
         .clip(true)
         .into()
 }
